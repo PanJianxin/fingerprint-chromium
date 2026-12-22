@@ -1,0 +1,650 @@
+diff --git a/chrome/browser/ui/views/frame/panda_space_controls.h b/chrome/browser/ui/views/frame/panda_space_controls.h
+--- a/chrome/browser/ui/views/frame/panda_space_controls.h
++++ b/chrome/browser/ui/views/frame/panda_space_controls.h
+@@ -5,9 +5,8 @@
+ #include <cmath>
+ #include <string_view>
+ #include "base/command_line.h"
++#include "base/no_destructor.h"
+ #include "base/time/time.h"
+-#include "ui/base/metadata/metadata_impl_macros.h"
+-#include "base/no_destructor.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/views/frame/panda_space_overview.h"
+ #include "chrome/browser/ui/views/frame/panda_space_ui.h"
+@@ -15,6 +14,7 @@
+ #include "components/zoom/zoom_controller.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "ui/base/hit_test.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/paint_vector_icon.h"
+@@ -36,10 +36,12 @@
+       "panda-native-space-diagnostics");
+ }
+ inline void EmitUiTrace(std::string_view stage, base::DictValue params) {
+-  if (!DiagnosticsEnabled()) return;
++  if (!DiagnosticsEnabled())
++    return;
+   params.Set("control", "spaceOverview");
+   params.Set("stage", std::string(stage));
+-  params.Set("timeTicksMs", base::TimeTicks::Now().since_origin().InMillisecondsF());
++  params.Set("timeTicksMs",
++             base::TimeTicks::Now().since_origin().InMillisecondsF());
+   Emit("uiTrace", std::move(params));
+ }
+ 
+@@ -47,7 +49,8 @@
+   if (ActionHandler().is_null())
+     return panda_space_overview::CreateInstanceCallback();
+   return base::BindRepeating([](std::string template_id) {
+-    Emit("createInstanceRequested", base::DictValue().Set("templateId", template_id));
++    Emit("createInstanceRequested",
++         base::DictValue().Set("templateId", template_id));
+   });
+ }
+ 
+@@ -63,28 +66,30 @@
+     RememberIdentity(config);
+     SetID(0x504102);
+     SetFocusBehavior(FocusBehavior::ALWAYS);
+-    SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" +
+-        config.name + "\n" + config.exit_ip + "\n空间总览（⌥S）"));
+-    GetViewAccessibility().SetName(base::UTF8ToUTF16(
+-        "空间总览，" + config.name + "，" + config.exit_ip));
++    SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" + config.name +
++                                     "\n" + config.exit_ip +
++                                     "\n空间总览（⌥S）"));
++    GetViewAccessibility().SetName(
++        base::UTF8ToUTF16("空间总览，" + config.name + "，" + config.exit_ip));
+     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 10), 9));
+-    layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
+     auto* dot = AddChildView(std::make_unique<views::View>());
+     dot->SetPreferredSize(gfx::Size(7, 7));
+-    dot->SetBackground(views::CreateRoundedRectBackground(
+-        SkColorSetRGB(38, 113, 237), 4));
++    dot->SetBackground(
++        views::CreateRoundedRectBackground(SkColorSetRGB(38, 113, 237), 4));
+     auto* identity = AddChildView(std::make_unique<views::Label>(
+         base::UTF8ToUTF16(config.enabled ? config.name : "空间总览")));
+     identity_label_ = identity;
+-    identity->SetFontList(identity->font_list().DeriveWithWeight(
+-        gfx::Font::Weight::SEMIBOLD));
++    identity->SetFontList(
++        identity->font_list().DeriveWithWeight(gfx::Font::Weight::SEMIBOLD));
+     identity->SetEnabledColor(SkColorSetRGB(42, 50, 64));
+     identity->SetElideBehavior(gfx::ELIDE_TAIL);
+     layout->SetFlexForView(identity, 1);
+     {
+-      auto* ip = AddChildView(std::make_unique<views::Label>(
+-          base::UTF8ToUTF16(config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip)));
++      auto* ip = AddChildView(std::make_unique<views::Label>(base::UTF8ToUTF16(
++          config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip)));
+       ip_label_ = ip;
+       ip->SetEnabledColor(SkColorSetRGB(104, 114, 130));
+       ip->SetElideBehavior(gfx::ELIDE_TAIL);
+@@ -95,27 +100,34 @@
+         kSavedTabGroupBarEverythingIcon, SkColorSetRGB(84, 99, 124), 18));
+     // Only the native button receives events; labels and icon never form a
+     // second hit target or an embedded browser.
+-    for (const auto& child : children()) child->SetCanProcessEventsWithinSubtree(false);
++    for (const auto& child : children())
++      child->SetCanProcessEventsWithinSubtree(false);
+     SetPreferredSize(gfx::Size(config.enabled ? 260 : 120, 34));
+-    SetProperty(views::kFlexBehaviorKey, views::FlexSpecification(
+-        views::MinimumFlexSizeRule::kScaleToMinimum,
+-        views::MaximumFlexSizeRule::kPreferred).WithOrder(1));
++    SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToMinimum,
++                                 views::MaximumFlexSizeRule::kPreferred)
++            .WithOrder(1));
+     AddAccelerator(ui::Accelerator(ui::VKEY_S, ui::EF_ALT_DOWN));
+     UpdateBackground();
+   }
+   bool RefreshIdentity() {
+-    const auto& config = content::panda::GetSpaceConfig(
+-        browser_view_->GetProfile()->GetPath());
++    const auto& config =
++        content::panda::GetSpaceConfig(browser_view_->GetProfile()->GetPath());
+     if (identity_enabled_ == config.enabled && identity_name_ == config.name &&
+-        identity_template_ == config.template_name && identity_ip_ == config.exit_ip)
++        identity_template_ == config.template_name &&
++        identity_ip_ == config.exit_ip)
+       return false;
+     RememberIdentity(config);
+-    identity_label_->SetText(base::UTF8ToUTF16(config.enabled ? config.name : "空间总览"));
+-    ip_label_->SetText(base::UTF8ToUTF16(config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip));
++    identity_label_->SetText(
++        base::UTF8ToUTF16(config.enabled ? config.name : "空间总览"));
++    ip_label_->SetText(base::UTF8ToUTF16(
++        config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip));
+     SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" + config.name +
+-                                    "\n" + config.exit_ip + "\n空间总览（⌥S）"));
+-    GetViewAccessibility().SetName(base::UTF8ToUTF16(
+-        "空间总览，" + config.name + "，" + config.exit_ip));
++                                     "\n" + config.exit_ip +
++                                     "\n空间总览（⌥S）"));
++    GetViewAccessibility().SetName(
++        base::UTF8ToUTF16("空间总览，" + config.name + "，" + config.exit_ip));
+     PreferredSizeChanged();
+     return true;
+   }
+@@ -139,6 +151,7 @@
+     }
+     views::Button::OnMouseReleased(event);
+   }
++
+  private:
+   void RememberIdentity(const content::panda::SpaceConfig& config) {
+     identity_enabled_ = config.enabled;
+@@ -149,47 +162,61 @@
+   base::DictValue DiagnosticCounts() const {
+     return base::DictValue()
+         .Set("windowId", browser_view_->browser()->GetSessionID().id())
+-        .Set("pressCount", press_count_).Set("releaseCount", release_count_)
++        .Set("pressCount", press_count_)
++        .Set("releaseCount", release_count_)
+         .Set("callbackCount", callback_count_);
+   }
+   void TraceInput(std::string_view stage, const ui::Event& event) {
+     auto params = DiagnosticCounts();
+-    params.Set("source", event.IsMouseEvent() ? "mouse" :
+-                          event.IsKeyEvent() ? "keyboard" : "other");
++    params.Set("source", event.IsMouseEvent() ? "mouse"
++                         : event.IsKeyEvent() ? "keyboard"
++                                              : "other");
+     params.Set("synthesized", event.IsSynthesized());
+-    params.Set("eventTimeTicksMs", event.time_stamp().since_origin().InMillisecondsF());
++    params.Set("eventTimeTicksMs",
++               event.time_stamp().since_origin().InMillisecondsF());
+     if (!event.time_stamp().is_null())
+-      params.Set("deliveryMs", (base::TimeTicks::Now() - event.time_stamp()).InMillisecondsF());
++      params.Set(
++          "deliveryMs",
++          (base::TimeTicks::Now() - event.time_stamp()).InMillisecondsF());
+     EmitUiTrace(stage, std::move(params));
+   }
+   void Invoked(const ui::Event& event) {
+     const bool diagnostics = DiagnosticsEnabled();
+     const bool opening = !PandaSpaceOverviewVisible(browser_view_);
+-    const auto started = diagnostics ? base::TimeTicks::Now() : base::TimeTicks();
++    const auto started =
++        diagnostics ? base::TimeTicks::Now() : base::TimeTicks();
+     if (diagnostics) {
+       ++callback_count_;
+       TraceInput("callback", event);
+       auto params = DiagnosticCounts();
+       params.Set("opening", opening);
+       if (event.IsMouseEvent() && !last_press_.is_null())
+-        params.Set("pressToCallbackMs", (started - last_press_).InMillisecondsF());
+-      EmitUiTrace(opening ? "openBegin" : "closeBegin", std::move(params));
+-    }
+-    PandaToggleSpaceOverview(browser_view_, CreateInstanceAction());
+-    if (!diagnostics || !opening || !PandaSpaceOverviewVisible(browser_view_)) return;
++        params.Set("pressToCallbackMs",
++                   (started - last_press_).InMillisecondsF());
++      EmitUiTrace(opening ? "openBegin" : "alreadyOpen", std::move(params));
++    }
++    PandaOpenSpaceOverview(browser_view_, CreateInstanceAction());
++    if (!diagnostics || !opening || !PandaSpaceOverviewVisible(browser_view_))
++      return;
+     auto attached = DiagnosticCounts();
+-    attached.Set("durationMs", (base::TimeTicks::Now() - started).InMillisecondsF());
++    attached.Set("durationMs",
++                 (base::TimeTicks::Now() - started).InMillisecondsF());
+     EmitUiTrace("openAttached", std::move(attached));
+     if (GetWidget() && GetWidget()->GetCompositor()) {
+-      GetWidget()->GetCompositor()->RequestSuccessfulPresentationTimeForNextFrame(
+-          base::BindOnce([](base::WeakPtr<BrowserView> view,
+-                            base::TimeTicks started, base::DictValue counts,
+-                            const viz::FrameTimingDetails& timing) {
+-            if (!view || !PandaSpaceOverviewVisible(view.get())) return;
+-            counts.Set("durationMs",
+-                (timing.presentation_feedback.timestamp - started).InMillisecondsF());
+-            EmitUiTrace("firstPresentation", std::move(counts));
+-          }, browser_view_->GetAsWeakPtr(), started, DiagnosticCounts()));
++      GetWidget()
++          ->GetCompositor()
++          ->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
++              [](base::WeakPtr<BrowserView> view, base::TimeTicks started,
++                 base::DictValue counts,
++                 const viz::FrameTimingDetails& timing) {
++                if (!view || !PandaSpaceOverviewVisible(view.get()))
++                  return;
++                counts.Set("durationMs",
++                           (timing.presentation_feedback.timestamp - started)
++                               .InMillisecondsF());
++                EmitUiTrace("firstPresentation", std::move(counts));
++              },
++              browser_view_->GetAsWeakPtr(), started, DiagnosticCounts()));
+       browser_view_->SchedulePaint();
+     }
+   }
+@@ -200,9 +227,10 @@
+   void UpdateBackground() {
+     SetBackground(views::CreateRoundedRectBackground(
+         GetState() == STATE_HOVERED ? SkColorSetRGB(233, 239, 249)
+-                                   : SkColorSetRGB(246, 248, 252), 17));
+-    SetBorder(views::CreateRoundedRectBorder(1, 17,
+-        SkColorSetRGB(226, 232, 242)));
++                                    : SkColorSetRGB(246, 248, 252),
++        17));
++    SetBorder(
++        views::CreateRoundedRectBorder(1, 17, SkColorSetRGB(226, 232, 242)));
+   }
+   const raw_ptr<BrowserView> browser_view_;
+   raw_ptr<views::Label> identity_label_ = nullptr;
+@@ -238,8 +266,13 @@
+     position_ = gfx::Point(x, y);
+     SchedulePaint();
+   }
++
+  private:
+-  void Tick() { phase_ += .12f; if (IsDrawn()) SchedulePaint(); }
++  void Tick() {
++    phase_ += .12f;
++    if (IsDrawn())
++      SchedulePaint();
++  }
+   void OnViewBoundsChanged(views::View*) override {
+     SetBoundsRect(owner_->GetLocalBounds());
+   }
+@@ -251,8 +284,8 @@
+     const float pulse = .7f + .3f * std::sin(phase_);
+     for (int i = 8; i > 0; --i) {
+       flags.setStrokeWidth(i * 1.5f);
+-      flags.setColor(SkColorSetARGB(static_cast<int>((12 + (8-i)*4) * pulse),
+-                                  40, 118, 245));
++      flags.setColor(SkColorSetARGB(
++          static_cast<int>((12 + (8 - i) * 4) * pulse), 40, 118, 245));
+       gfx::RectF border(GetLocalBounds());
+       border.Inset(2);
+       canvas->DrawRoundRect(border, 12, flags);
+@@ -262,8 +295,10 @@
+       // contents container can have additional native insets or split views,
+       // so convert from the compositor view's screen bounds, including zoom.
+       auto* contents = owner_->GetActiveWebContents();
+-      auto* page_view = contents ? contents->GetRenderWidgetHostView() : nullptr;
+-      if (!page_view) return;
++      auto* page_view =
++          contents ? contents->GetRenderWidgetHostView() : nullptr;
++      if (!page_view)
++        return;
+       const double zoom = blink::ZoomLevelToZoomFactor(
+           zoom::ZoomController::GetZoomLevelForWebContents(contents));
+       gfx::Point point = page_view->GetViewBounds().origin();
+@@ -273,17 +308,17 @@
+       flags.setStyle(cc::PaintFlags::kStroke_Style);
+       flags.setStrokeWidth(2);
+       flags.setColor(SkColorSetARGB(180, 38, 113, 237));
+-      canvas->DrawCircle(gfx::PointF(point), 7 + 2*pulse, flags);
+-      gfx::Rect tip(point.x()+14, point.y()+10, 160, 30);
++      canvas->DrawCircle(gfx::PointF(point), 7 + 2 * pulse, flags);
++      gfx::Rect tip(point.x() + 14, point.y() + 10, 160, 30);
+       tip.AdjustToFit(GetLocalBounds());
+       canvas->FillRect(tip, SkColorSetARGB(240, 255, 255, 255));
+       canvas->DrawStringRectWithFlags(action_, gfx::FontList(),
+-          SkColorSetRGB(44, 53, 66), tip,
+-          gfx::Canvas::NO_SUBPIXEL_RENDERING);
++                                      SkColorSetRGB(44, 53, 66), tip,
++                                      gfx::Canvas::NO_SUBPIXEL_RENDERING);
+     }
+   }
+   const raw_ptr<BrowserView> owner_;
+-  gfx::Point position_{-1,-1};
++  gfx::Point position_{-1, -1};
+   std::u16string action_;
+   float phase_ = 0;
+   base::RepeatingTimer timer_;
+@@ -300,9 +335,10 @@
+   explicit TakeoverButton(PressedCallback callback)
+       : views::Button(std::move(callback)) {
+     SetFocusBehavior(FocusBehavior::ALWAYS);
+-    SetPreferredSize(gfx::Size(64, 32));
++    SetPreferredSize(gfx::Size(56, 28));
+     GetViewAccessibility().SetName(u"接管");
+   }
++
+  private:
+   void StateChanged(ButtonState old_state) override {
+     views::Button::StateChanged(old_state);
+@@ -313,82 +349,121 @@
+     bounds.Inset(0.5f);
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
+-      flags.setColor(SkColorSetARGB(GetState() == STATE_PRESSED ? 42 : 24,
++    flags.setColor(SkColorSetARGB(GetState() == STATE_PRESSED   ? 38
++                                  : GetState() == STATE_HOVERED ? 27
++                                                                : 15,
+                                   255, 255, 255));
+-      canvas->DrawRoundRect(bounds, 8, flags);
+-    }
++    canvas->DrawRoundRect(bounds, 8, flags);
+     flags.setStyle(cc::PaintFlags::kStroke_Style);
+     flags.setStrokeWidth(1);
+-    flags.setColor(SkColorSetARGB(HasFocus() ? 255 : 140, 255, 255, 255));
++    flags.setColor(HasFocus() ? SkColorSetARGB(180, 121, 174, 255)
++                              : SkColorSetARGB(32, 255, 255, 255));
+     canvas->DrawRoundRect(bounds, 8, flags);
+-    // This control belongs to a translucent native overlay. Paint the chosen
+-    // white directly, without LabelButton/theme readability recoloring.
+-    canvas->DrawStringRectWithFlags(u"接管", gfx::FontList(), SK_ColorWHITE,
+-        GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER |
+-                              gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    canvas->DrawStringRectWithFlags(
++        u"接管",
++        panda_space_overview::OverviewFont(12).DeriveWithWeight(
++            gfx::Font::Weight::MEDIUM),
++        SkColorSetRGB(244, 247, 252), GetLocalBounds(),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
+   }
+ };
+ BEGIN_METADATA(TakeoverButton)
+ END_METADATA
+ 
+-class AgentPill : public views::BoxLayoutView, public views::ViewObserver {
+- public:
+-  METADATA_HEADER(AgentPill, views::BoxLayoutView)
++class AgentPill : public views::View, public views::ViewObserver {
++ public:
++  METADATA_HEADER(AgentPill, views::View)
+  public:
+   explicit AgentPill(BrowserView* owner) : owner_(owner) {
+     SetID(kAgentPillId);
+-    // WebContents paints into its own compositor layer. A non-layered sibling
+-    // can exist in AX yet paint underneath it; the takeover control must stay
+-    // on a transparent native layer above the actual page.
++    // Stay above the native page on a transparent layer; text uses grayscale
++    // rendering so it never samples the page beneath the rounded surface.
+     SetPaintToLayer();
+     layer()->SetFillsBoundsOpaquely(false);
+-    SetPreferredSize(gfx::Size(380, 48));
+-    SetOrientation(views::BoxLayout::Orientation::kHorizontal);
+-    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+-    SetInsideBorderInsets(gfx::Insets::VH(6, 12));
+-    SetBetweenChildSpacing(12);
+     SetBackground(views::CreateRoundedRectBackground(
+-        SkColorSetARGB(235, 42, 51, 65), 24));
+-    auto* text = AddChildView(std::make_unique<views::BoxLayoutView>());
+-    text->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-    const auto& config = content::panda::GetSpaceConfig(owner->GetProfile()->GetPath());
+-    auto* name = panda_space_overview::AddLabel(text,
+-        base::UTF8ToUTF16(config.template_name + " · " + config.name),
+-        SK_ColorWHITE, true);
+-    name->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    name->SetAutoColorReadabilityEnabled(false);
+-    auto* status = panda_space_overview::AddLabel(text, u"Agent 正在控制",
+-        SkColorSetRGB(121, 174, 255));
+-    status->SetAutoColorReadabilityEnabled(false);
+-    SetFlexForView(text, 1);
+-    auto* takeover = AddChildView(std::make_unique<TakeoverButton>(
++        SkColorSetARGB(244, 38, 46, 59), 16));
++    icon_ = AddChildView(std::make_unique<views::View>());
++    icon_->SetBackground(views::CreateRoundedRectBackground(
++        SkColorSetARGB(15, 255, 255, 255), 8));
++    spinner_ = icon_->AddChildView(std::make_unique<views::Throbber>(14));
++    spinner_->SetColorId(ui::kColorRefPrimary80);
++    icon_->SetCanProcessEventsWithinSubtree(false);
++    const auto& config =
++        content::panda::GetSpaceConfig(owner->GetProfile()->GetPath());
++    const std::string display_name =
++        panda_space_overview::InstanceDisplayName(config);
++    const std::string title = config.template_name.empty()
++                                  ? display_name
++                                  : config.template_name + " · " + display_name;
++    name_ = panda_space_overview::AddLabel(this, base::UTF8ToUTF16(title),
++                                           SkColorSetRGB(246, 248, 252));
++    name_->SetFontList(panda_space_overview::OverviewFont(13).DeriveWithWeight(
++        gfx::Font::Weight::MEDIUM));
++    name_->SetElideBehavior(gfx::ELIDE_TAIL);
++    name_->SetCanProcessEventsWithinSubtree(false);
++    status_ = panda_space_overview::AddLabel(this, u"Agent 正在控制",
++                                             SkColorSetRGB(140, 184, 247));
++    status_->SetFontList(panda_space_overview::OverviewFont(11));
++    status_->SetCanProcessEventsWithinSubtree(false);
++    takeover_ = AddChildView(std::make_unique<TakeoverButton>(
+         base::BindRepeating(&AgentPill::TakeOver, base::Unretained(this))));
+-    takeover->SetTooltipText(u"暂停 Agent，手动操作当前实例");
++    takeover_->SetTooltipText(u"暂停 Agent，手动操作当前实例");
++    const int text_width =
++        std::max(gfx::GetStringWidth(name_->GetText(), name_->font_list()),
++                 gfx::GetStringWidth(status_->GetText(), status_->font_list()));
++    preferred_width_ = std::clamp(126 + text_width, 236, 420);
++    SetPreferredSize(gfx::Size(preferred_width_, 46));
+     observation_.Observe(owner);
++    spinner_->Start();
+     Position();
+   }
++
+  private:
+   void AddedToWidget() override {
+-    views::BoxLayoutView::AddedToWidget();
++    views::View::AddedToWidget();
+     Position();
+   }
+-  void Position() { SetBounds(std::max(0,(owner_->width()-380)/2),
+-                              std::max(0,owner_->height()-64),
+-                              std::min(380,owner_->width()),48); }
++  void Position() {
++    const int pill_width =
++        std::min(preferred_width_, std::max(0, owner_->width() - 32));
++    SetBounds(std::max(0, (owner_->width() - pill_width) / 2),
++              std::max(0, owner_->height() - 64), pill_width, 46);
++  }
++  void Layout(PassKey) override {
++    icon_->SetBounds(12, 11, 24, 24);
++    spinner_->SetBounds(5, 5, 14, 14);
++    const int text_width = std::max(0, width() - 126);
++    name_->SetBounds(46, 7, text_width, 17);
++    status_->SetBounds(46, 24, text_width, 15);
++    takeover_->SetBounds(std::max(0, width() - 68), 9, 56, 28);
++    LayoutSuperclass<views::View>(this);
++  }
+   void OnViewBoundsChanged(views::View*) override { Position(); }
+   void OnViewIsDeleting(views::View*) override { observation_.Reset(); }
+   void TakeOver() {
+-    const auto& config = content::panda::GetSpaceConfig(owner_->GetProfile()->GetPath());
+-    Emit("agentTakeover", base::DictValue().Set("instanceId", config.instance_id));
++    const auto& config =
++        content::panda::GetSpaceConfig(owner_->GetProfile()->GetPath());
++    Emit("agentTakeover",
++         base::DictValue().Set("instanceId", config.instance_id));
+     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE, base::BindOnce([](base::WeakPtr<BrowserView> owner) {
+-          if (owner) PandaSetSpaceAgentState(owner->browser(), false, "", -1, -1);
+-        }, owner_->GetAsWeakPtr()));
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<BrowserView> owner) {
++                         if (owner)
++                           PandaSetSpaceAgentState(owner->browser(), false, "",
++                                                   -1, -1);
++                       },
++                       owner_->GetAsWeakPtr()));
+   }
+   const raw_ptr<BrowserView> owner_;
++  int preferred_width_ = 236;
++  raw_ptr<views::View> icon_ = nullptr;
++  raw_ptr<views::Throbber> spinner_ = nullptr;
++  raw_ptr<views::Label> name_ = nullptr;
++  raw_ptr<views::Label> status_ = nullptr;
++  raw_ptr<TakeoverButton> takeover_ = nullptr;
+   base::ScopedObservation<views::View, views::ViewObserver> observation_{this};
+ };
++
+ BEGIN_METADATA(AgentPill)
+ END_METADATA
+ 
+@@ -399,8 +474,7 @@
+ }
+ void PandaShowSpaceOverview(BrowserWindowInterface* browser) {
+   if (auto* view = BrowserView::GetBrowserViewForBrowser(browser)) {
+-    if (!PandaSpaceOverviewVisible(view))
+-      PandaToggleSpaceOverview(view, panda_space_controls::CreateInstanceAction());
++    PandaOpenSpaceOverview(view, panda_space_controls::CreateInstanceAction());
+   }
+ }
+ bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser) {
+@@ -408,44 +482,59 @@
+   return view && PandaSpaceOverviewVisible(view);
+ }
+ int PandaSpaceOverviewNonClientHitTest(BrowserWindowInterface* browser,
+-                                      const gfx::Point& point) {
++                                       const gfx::Point& point) {
+   auto* view = BrowserView::GetBrowserViewForBrowser(browser);
+   return view ? panda_space_overview::NonClientHitTest(view, point) : HTNOWHERE;
+ }
+ void PandaRefreshSpaceIdentity(BrowserWindowInterface* browser) {
+   auto* view = BrowserView::GetBrowserViewForBrowser(browser);
+-  if (!view) return;
++  if (!view)
++    return;
+   auto* control = view->GetViewByID(0x504102);
+-  if (!control || !static_cast<panda_space_controls::Control*>(control)->RefreshIdentity())
++  if (!control ||
++      !static_cast<panda_space_controls::Control*>(control)->RefreshIdentity())
+     return;
+   for (const auto& [owner, overview] : panda_space_overview::OpenOverviews())
+-    if (overview) PandaRefreshSpaceOverview(owner);
+-}
+-void PandaSetSpaceAgentState(BrowserWindowInterface* browser, bool active,
+-                            const std::string& action, int x, int y) {
+-  const auto& config = content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
+-  const bool changed = active
+-      ? content::panda::ActiveAgentInstances().insert(config.instance_id).second
+-      : content::panda::ActiveAgentInstances().erase(config.instance_id) != 0;
++    if (overview)
++      PandaRefreshSpaceOverview(owner);
++}
++void PandaSetSpaceAgentState(BrowserWindowInterface* browser,
++                             bool active,
++                             const std::string& action,
++                             int x,
++                             int y) {
++  const auto& config =
++      content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++  const bool changed = active ? content::panda::ActiveAgentInstances()
++                                    .insert(config.instance_id)
++                                    .second
++                              : content::panda::ActiveAgentInstances().erase(
++                                    config.instance_id) != 0;
+   // Pointer/action updates repaint only the native visual; a status transition
+   // updates existing badges and never replaces cards during mouse capture.
+   if (changed) {
+     for (const auto& [owner, overview] : panda_space_overview::OpenOverviews())
+-      if (overview) overview->RefreshAgentState(config.instance_id, active);
++      if (overview)
++        overview->RefreshAgentState(config.instance_id, active);
+   }
+   auto* view = BrowserView::GetBrowserViewForBrowser(browser);
+-  if (!view) return;
++  if (!view)
++    return;
+   auto* visual = view->GetViewByID(panda_space_controls::kAgentVisualId);
+   auto* pill = view->GetViewByID(panda_space_controls::kAgentPillId);
+   if (!active) {
+-    if (visual) view->RemoveChildViewT(visual);
+-    if (pill) view->RemoveChildViewT(pill);
++    if (visual)
++      view->RemoveChildViewT(visual);
++    if (pill)
++      view->RemoveChildViewT(pill);
+     return;
+   }
+-  if (!visual) visual = view->AddChildView(
+-      std::make_unique<panda_space_controls::AgentVisual>(view));
+-  static_cast<panda_space_controls::AgentVisual*>(visual)->Update(action,x,y);
+-  if (!pill) pill = view->AddChildView(
+-      std::make_unique<panda_space_controls::AgentPill>(view));
++  if (!visual)
++    visual = view->AddChildView(
++        std::make_unique<panda_space_controls::AgentVisual>(view));
++  static_cast<panda_space_controls::AgentVisual*>(visual)->Update(action, x, y);
++  if (!pill)
++    pill = view->AddChildView(
++        std::make_unique<panda_space_controls::AgentPill>(view));
+ }
+ #endif
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+--- a/chrome/browser/ui/views/frame/panda_space_overview.h
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -837,8 +837,20 @@
+   void Show(CreateInstanceCallback create_instance) {
+     if (!create_instance.is_null())
+       create_instance_ = std::move(create_instance);
+-    if (!create_instance_.is_null() && !create_card_)
++    const bool add_create_card = !create_instance_.is_null() && !create_card_;
++    if (add_create_card)
+       AddCreateCard();
++    // Entry points only show the overview. Repeated clicks leave the current
++    // selection, focus, thumbnail subscriptions and visible state unchanged.
++    if (GetVisible()) {
++      SetBoundsRect(browser_view_->GetLocalBounds());
++      browser_view_->ReorderChildView(this,
++                                      browser_view_->children().size() - 1);
++      SchedulePaint();
++      if (add_create_card)
++        ApplyFilter();
++      return;
++    }
+     closing_ = false;
+     SetBoundsRect(browser_view_->GetLocalBounds());
+     SetVisible(true);
+@@ -1312,17 +1324,13 @@
+   }
+ }
+ 
+-inline void PandaToggleSpaceOverview(
++inline void PandaOpenSpaceOverview(
+     BrowserView* browser_view,
+     panda_space_overview::CreateInstanceCallback create_instance = {}) {
+   auto& open = panda_space_overview::OpenOverviews();
+   auto it = open.find(browser_view);
+   if (it != open.end() && it->second) {
+-    if (it->second->GetVisible()) {
+-      it->second->QueueClose();
+-    } else {
+-      it->second->Show(std::move(create_instance));
+-    }
++    it->second->Show(std::move(create_instance));
+     return;
+   }
+   auto overview = std::make_unique<panda_space_overview::Overview>(
+diff --git a/chrome/browser/ui/views/frame/panda_space_ui.h b/chrome/browser/ui/views/frame/panda_space_ui.h
+--- a/chrome/browser/ui/views/frame/panda_space_ui.h
++++ b/chrome/browser/ui/views/frame/panda_space_ui.h
+@@ -7,19 +7,25 @@
+ #include "base/values.h"
+ 
+ class BrowserWindowInterface;
+-namespace gfx { class Point; }
++namespace gfx {
++class Point;
++}
+ 
+ // Metadata-only UI/lifecycle bridge. Page rendering and native input never
+ // travel through this interface or the local manager's control socket.
+ using PandaSpaceActionHandler =
+     base::RepeatingCallback<void(std::string, base::DictValue)>;
+ void PandaSetSpaceActionHandler(PandaSpaceActionHandler handler);
++// Idempotently show the overview; only its return action or Esc dismisses it.
+ void PandaShowSpaceOverview(BrowserWindowInterface* browser);
+ bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser);
+ int PandaSpaceOverviewNonClientHitTest(BrowserWindowInterface* browser,
+-                                      const gfx::Point& point);
++                                       const gfx::Point& point);
+ void PandaRefreshSpaceIdentity(BrowserWindowInterface* browser);
+-void PandaSetSpaceAgentState(BrowserWindowInterface* browser, bool active,
+-                            const std::string& action, int x, int y);
++void PandaSetSpaceAgentState(BrowserWindowInterface* browser,
++                             bool active,
++                             const std::string& action,
++                             int x,
++                             int y);
+ 
+ #endif

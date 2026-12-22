@@ -1,0 +1,214 @@
+diff --git a/chrome/browser/profiles/profile_attributes_storage.cc b/chrome/browser/profiles/profile_attributes_storage.cc
+--- a/chrome/browser/profiles/profile_attributes_storage.cc
++++ b/chrome/browser/profiles/profile_attributes_storage.cc
+@@ -46,6 +46,7 @@
+ #include "components/signin/public/identity_manager/account_managed_status_finder.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/panda_space_config.h"
+ #include "google_apis/gaia/gaia_id.h"
+ #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
+ #include "third_party/icu/source/i18n/unicode/coll.h"
+@@ -271,6 +272,30 @@
+   // Populate the attributes storage.
+   ScopedDictPrefUpdate update(prefs_, prefs::kProfileAttributes);
+   base::DictValue& attributes = update.Get();
++  if (content::panda::IsNativeSpaceHost()) {
++    // A new native host has no open managed instances. Discard stale
++    // registrations before Chromium materializes them and migrates names.
++    base::DictValue retained_attributes;
++    for (auto entry : attributes) {
++      if (!content::panda::IsManagedSpaceProfileKey(entry.first))
++        retained_attributes.Set(entry.first, entry.second.Clone());
++    }
++    if (retained_attributes.size() != attributes.size())
++      attributes = std::move(retained_attributes);
++
++    const auto is_managed_key = [](const base::Value& value) {
++      const auto* key = value.GetIfString();
++      return key && content::panda::IsManagedSpaceProfileKey(*key);
++    };
++    ScopedListPrefUpdate order(prefs_, prefs::kProfilesOrder);
++    order.Get().EraseIf(is_managed_key);
++    ScopedListPrefUpdate last_active(prefs_, prefs::kProfilesLastActive);
++    last_active.Get().EraseIf(is_managed_key);
++    if (content::panda::IsManagedSpaceProfileKey(
++            prefs_->GetFilePath(prefs::kProfileLastUsed).AsUTF8Unsafe())) {
++      prefs_->ClearPref(prefs::kProfileLastUsed);
++    }
++  }
+   for (auto kv : attributes) {
+     DCHECK(kv.second.is_dict());
+     base::DictValue& info = kv.second.GetDict();
+diff --git a/chrome/browser/profiles/profile_manager.cc b/chrome/browser/profiles/profile_manager.cc
+--- a/chrome/browser/profiles/profile_manager.cc
++++ b/chrome/browser/profiles/profile_manager.cc
+@@ -614,6 +614,10 @@
+         LOG(WARNING) << "Invalid entry in " << prefs::kProfilesLastActive;
+         continue;
+       }
++      if (content::panda::IsNativeSpaceHost() &&
++          content::panda::IsManagedSpaceProfileKey(*profile_base_name)) {
++        continue;
++      }
+       Profile* profile =
+           profile_manager->GetProfile(profile_manager->user_data_dir().Append(
+               base::FilePath::FromUTF8Unsafe(*profile_base_name)));
+@@ -957,6 +961,12 @@
+   DCHECK(local_state);
+   base::FilePath last_used_profile_base_name =
+       local_state->GetFilePath(prefs::kProfileLastUsed);
++  // Space restores its instances through the controller, by ID.
++  if (content::panda::IsNativeSpaceHost() &&
++      content::panda::IsManagedSpaceProfileKey(
++          last_used_profile_base_name.AsUTF8Unsafe())) {
++    return base::FilePath::FromASCII(chrome::kInitialProfile);
++  }
+   // Make sure the system profile can't be the one marked as the last one used
+   // since it shouldn't get a browser.
+   if (!last_used_profile_base_name.empty() &&
+@@ -1177,9 +1187,7 @@
+   // A managed open may fail before its configuration validates. Allow the
+   // native controller to retire that loaded Profile without deleting its data.
+   const bool failed_managed_open =
+-      base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
+-      !path.ReferencesParent() && path.DirName() == user_data_dir_ &&
+-      path.BaseName().AsUTF8Unsafe().starts_with("Panda-");
++      content::panda::IsManagedSpaceProfilePath(path, user_data_dir_);
+   if (!content::panda::GetSpaceConfig(path).enabled && !failed_managed_open) {
+     std::move(callback).Run(false); return;
+   }
+@@ -1314,7 +1322,16 @@
+   size_t avatar_index;
+   std::string profile_name;
+   std::string supervised_user_id;
+-  if (profile->IsGuestSession()) {
++  const bool is_managed_space_profile =
++      content::panda::IsManagedSpaceProfilePath(profile->GetPath(),
++                                                user_data_dir_);
++
++  if (is_managed_space_profile) {
++    // The directory name already carries PandaBrowser's instance UUID.
++    // Space uses the separately supplied display name in its own UI.
++    profile_name = profile->GetPath().BaseName().AsUTF8Unsafe();
++    avatar_index = profiles::GetPlaceholderAvatarIndex();
++  } else if (profile->IsGuestSession()) {
+     profile_name = l10n_util::GetStringUTF8(IDS_PROFILES_GUEST_PROFILE_NAME);
+     avatar_index = 0;
+   } else {
+@@ -2120,10 +2137,16 @@
+   ProfileAttributesInitParams init_params;
+   init_params.profile_path = profile->GetPath();
+ 
+-  // Profile name and avatar are set by InitProfileUserPrefs and stored in the
+-  // profile. Use those values to setup the entry in profile attributes storage.
+-  init_params.profile_name =
+-      base::UTF8ToUTF16(profile->GetPrefs()->GetString(prefs::kProfileName));
++  // Existing Space Profiles may still have a Chromium display name in their
++  // Preferences. Their host registration always uses the instance identity.
++  if (content::panda::IsManagedSpaceProfilePath(init_params.profile_path,
++                                                user_data_dir_)) {
++    init_params.profile_name =
++        base::UTF8ToUTF16(init_params.profile_path.BaseName().AsUTF8Unsafe());
++  } else {
++    init_params.profile_name =
++        base::UTF8ToUTF16(profile->GetPrefs()->GetString(prefs::kProfileName));
++  }
+ 
+   init_params.icon_index =
+       profile->GetPrefs()->GetInteger(prefs::kProfileAvatarIndex);
+@@ -2185,7 +2208,9 @@
+     // Some profiles might become ephemeral after they are created.
+     // Don't persist the System Profile as one of the last actives, it should
+     // never get a browser.
+-    if (!IsRegisteredAsEphemeral(&GetProfileAttributesStorage(),
++    if (!content::panda::IsManagedSpaceProfilePath((*it)->GetPath(),
++                                                  user_data_dir_) &&
++        !IsRegisteredAsEphemeral(&GetProfileAttributesStorage(),
+                                  (*it)->GetPath()) &&
+         profile_paths.find(profile_path) == profile_paths.end() &&
+         profile_path != base::FilePath(chrome::kSystemProfileDir)) {
+@@ -2272,7 +2297,9 @@
+   if (profiles_info_.find(last_active->GetPath()) != profiles_info_.end() &&
+       !last_active->IsSystemProfile()) {
+     base::FilePath profile_path_base = last_active->GetBaseName();
+-    if (profile_path_base != GetLastUsedProfileBaseName()) {
++    if (!content::panda::IsManagedSpaceProfilePath(last_active->GetPath(),
++                                                  user_data_dir_) &&
++        profile_path_base != GetLastUsedProfileBaseName()) {
+       profiles::SetLastUsedProfile(profile_path_base);
+     }
+ 
+diff --git a/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+--- a/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
++++ b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+@@ -1,13 +1,34 @@
+ // Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
+ #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
+ #define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
++#include "base/functional/bind.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "content/public/browser/panda_space_config.h"
+ 
+ inline void PandaCloseManagedProfile(const base::FilePath& path,
+                                     base::OnceCallback<void(bool)> callback) {
+   auto* manager = g_browser_process->profile_manager();
+-  if (!manager) { std::move(callback).Run(false); return; }
+-  manager->UnloadPandaProfile(path, std::move(callback));
++  if (!manager) {
++    std::move(callback).Run(false);
++    return;
++  }
++  manager->UnloadPandaProfile(
++      path,
++      base::BindOnce(
++          [](ProfileManager* profile_manager, const base::FilePath& profile_path,
++             base::OnceCallback<void(bool)> completion, bool closed) {
++            if (closed) {
++              // Remove the host registration after Profile destruction.
++              // The manager still owns the directory and any reuse policy.
++              auto& storage = profile_manager->GetProfileAttributesStorage();
++              if (storage.GetProfileAttributesWithPath(profile_path))
++                storage.RemoveProfile(profile_path);
++              content::panda::SpaceConfigs().erase(profile_path);
++            }
++            std::move(completion).Run(closed);
++          },
++          base::Unretained(manager), path, std::move(callback)));
+ }
+ #endif
+diff --git a/content/public/browser/panda_space_config.h b/content/public/browser/panda_space_config.h
+--- a/content/public/browser/panda_space_config.h
++++ b/content/public/browser/panda_space_config.h
+@@ -5,6 +5,7 @@
+ #include <map>
+ #include <set>
+ #include <string>
++#include <string_view>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+@@ -14,6 +15,21 @@
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ 
+ namespace content::panda {
++
++inline bool IsNativeSpaceHost() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space");
++}
++
++inline bool IsManagedSpaceProfileKey(std::string_view key) {
++  return key.starts_with("Panda-");
++}
++
++inline bool IsManagedSpaceProfilePath(const base::FilePath& path,
++                                      const base::FilePath& user_data_dir) {
++  return IsNativeSpaceHost() && !path.ReferencesParent() &&
++         path.DirName() == user_data_dir &&
++         IsManagedSpaceProfileKey(path.BaseName().AsUTF8Unsafe());
++}
+ 
+ // A managed Profile is immutable while running. Each renderer and NetworkContext
+ // obtains its own Profile's configuration, never another instance's launch flags.

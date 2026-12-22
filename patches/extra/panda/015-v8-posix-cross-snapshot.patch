@@ -1,0 +1,31 @@
+--- a/v8/src/base/platform/platform-posix.cc
++++ b/v8/src/base/platform/platform-posix.cc
+@@ -1485,17 +1485,19 @@
+ #endif  // V8_OS_ZOS
+ }
+ 
+-// static
+-void Stack::SaveStackLimit() { UNREACHABLE(); }
+-
+-// static
+-Stack::StackSlot Stack::GetStackLimit() { UNREACHABLE(); }
+-
+-// static
+-void Stack::SetCurrentThreadStackBounds(uintptr_t, uintptr_t) { UNREACHABLE(); }
+-
+ #endif  // !defined(V8_OS_FREEBSD) && !defined(V8_OS_DARWIN) &&
+         // !defined(_AIX) && !defined(V8_OS_SOLARIS)
++
++// Keep the Windows-only helpers available to cross-snapshot tools on every
++// POSIX host. They must never execute on a POSIX host.
++// static
++void Stack::SaveStackLimit() { UNREACHABLE(); }
++
++// static
++Stack::StackSlot Stack::GetStackLimit() { UNREACHABLE(); }
++
++// static
++void Stack::SetCurrentThreadStackBounds(uintptr_t, uintptr_t) { UNREACHABLE(); }
+ 
+ // static
+ Stack::StackSlot Stack::GetCurrentStackPosition() {

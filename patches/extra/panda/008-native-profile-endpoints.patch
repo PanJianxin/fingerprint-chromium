@@ -1,0 +1,1099 @@
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+@@ -386,6 +386,20 @@
+                    params.navigated_or_inserted_contents);
+ }
+ 
++scoped_refptr<DevToolsAgentHost>
++ChromeDevToolsManagerDelegate::CreateNewTargetForPandaSpace(
++    content::BrowserContext* context, const GURL& url, TargetType target_type) {
++  NavigateParams params(Profile::FromBrowserContext(context), url,
++                        ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
++  params.disposition = WindowOpenDisposition::NEW_BACKGROUND_TAB;
++  params.window_action = NavigateParams::WindowAction::kNoAction;
++  Navigate(&params);
++  if (!params.navigated_or_inserted_contents) return nullptr;
++  return target_type == DevToolsManagerDelegate::kTab
++      ? DevToolsAgentHost::GetOrCreateForTab(params.navigated_or_inserted_contents)
++      : DevToolsAgentHost::GetOrCreateFor(params.navigated_or_inserted_contents);
++}
++
+ std::vector<content::BrowserContext*>
+ ChromeDevToolsManagerDelegate::GetBrowserContexts() {
+   return DevToolsBrowserContextManager::GetInstance().GetBrowserContexts();
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.h b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.h
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.h
+@@ -87,6 +87,9 @@
+       const GURL& url,
+       TargetType target_type,
+       bool new_window) override;
++  scoped_refptr<content::DevToolsAgentHost> CreateNewTargetForPandaSpace(
++      content::BrowserContext* context, const GURL& url,
++      TargetType target_type) override;
+   bool HasBundledFrontendResources() override;
+   void AcceptDebugging(AcceptCallback) override;
+   void SetActiveWebSocketConnections(size_t count) override;
+diff --git a/chrome/browser/devtools/chrome_devtools_session.cc b/chrome/browser/devtools/chrome_devtools_session.cc
+--- a/chrome/browser/devtools/chrome_devtools_session.cc
++++ b/chrome/browser/devtools/chrome_devtools_session.cc
+@@ -109,8 +109,12 @@
+     emulation_handler_ =
+         std::make_unique<EmulationHandler>(agent_host, &dispatcher_);
+   }
+-  if (IsDomainAvailableToUntrustedClient<TargetHandler>() ||
+-      channel->GetClient()->IsTrusted()) {
++  // Chrome's Target.createTarget override selects the last-used Profile.
++  // Scoped native endpoints use content's TargetHandler, which owns the
++  // exact BrowserContext and creates its pages without activating a window.
++  if (!channel->GetClient()->GetBrowserContextForPandaSpace() &&
++      (IsDomainAvailableToUntrustedClient<TargetHandler>() ||
++       channel->GetClient()->IsTrusted())) {
+     target_handler_ = std::make_unique<TargetHandler>(
+         &dispatcher_, channel->GetClient()->IsTrusted(),
+         channel->GetClient()->MayReadLocalFiles());
+diff --git a/chrome/browser/extensions/extension_service.cc b/chrome/browser/extensions/extension_service.cc
+--- a/chrome/browser/extensions/extension_service.cc
++++ b/chrome/browser/extensions/extension_service.cc
+@@ -16,6 +16,7 @@
+ #include "base/auto_reset.h"
+ #include "base/check_op.h"
+ #include "base/command_line.h"
++#include "content/public/browser/panda_space_config.h"
+ #include "base/debug/alias.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
+@@ -227,6 +228,20 @@
+   CHECK(BrowserThread::CurrentlyOn(BrowserThread::UI));
+   TRACE_EVENT0("browser,startup", "ExtensionService::ExtensionService::ctor");
+ 
++  const auto& panda_config = content::panda::GetSpaceConfig(profile_->GetPath());
++  if (panda_config.enabled) {
++    panda_command_line_ = std::make_unique<base::CommandLine>(*command_line_);
++    for (const char* key : {"load-extension", "disable-extensions",
++                            "disable-extensions-except"}) {
++      panda_command_line_->RemoveSwitch(key);
++      if (const auto* value = panda_config.switches.FindString(key))
++        panda_command_line_->AppendSwitchNative(key, base::FilePath::FromUTF8Unsafe(*value).value());
++    }
++    command_line_ = panda_command_line_.get();
++    extensions_enabled = extensions_enabled &&
++        !command_line_->HasSwitch("disable-extensions");
++  }
++
+   extension_registrar_delegate_->Init(extension_registrar_);
+   extension_registrar_->Init(extension_registrar_delegate_.get(),
+                              extensions_enabled, command_line_,
+diff --git a/chrome/browser/extensions/extension_service.h b/chrome/browser/extensions/extension_service.h
+--- a/chrome/browser/extensions/extension_service.h
++++ b/chrome/browser/extensions/extension_service.h
+@@ -312,6 +312,8 @@
+   // Chrome.
+   void LogExtensionsOnChromeUrlsSwitchWarningIfNeeded();
+ 
++  // Managed Profiles keep extension launch switches independent.
++  std::unique_ptr<base::CommandLine> panda_command_line_;
+   raw_ptr<const base::CommandLine> command_line_ = nullptr;
+ 
+   // The normal profile associated with this ExtensionService.
+diff --git a/chrome/browser/profiles/profile_impl.cc b/chrome/browser/profiles/profile_impl.cc
+--- a/chrome/browser/profiles/profile_impl.cc
++++ b/chrome/browser/profiles/profile_impl.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/profiles/profile_impl.h"
+ #include "content/public/browser/panda_space_config.h"
++#include "chrome/browser/ui/views/frame/panda_space_devtools.h"
+ 
+ #include <stddef.h>
+ 
+@@ -889,6 +890,7 @@
+ }
+ 
+ ProfileImpl::~ProfileImpl() {
++  content::DevToolsAgentHost::StopRemoteDebuggingServerForBrowserContext(this);
+   MaybeSendDestroyedNotification();
+ 
+ #if BUILDFLAG(ENABLE_SESSION_SERVICE)
+@@ -1145,6 +1147,9 @@
+     base::ReadFileToStringWithMaxSize(
+         GetPath().AppendASCII("pandaEnvironment.json"), &config, 65536);
+     content::panda::InitializeSpaceConfig(GetPath(), config);
++    const auto& space = content::panda::GetSpaceConfig(GetPath());
++    if (space.enabled && space.debug_port > 0)
++      PandaStartProfileEndpoint(this, space.debug_port);
+   }
+ 
+   TRACE_EVENT0("browser", "ProfileImpl::OnPrefsLoaded");
+diff --git a/chrome/browser/profiles/profile_manager.cc b/chrome/browser/profiles/profile_manager.cc
+--- a/chrome/browser/profiles/profile_manager.cc
++++ b/chrome/browser/profiles/profile_manager.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "content/public/browser/panda_space_config.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ 
+ #include <stdint.h>
+ 
+@@ -1169,6 +1171,48 @@
+   return profile_shortcut_manager_.get();
+ }
+ 
++void ProfileManager::UnloadPandaProfile(
++    const base::FilePath& path, base::OnceCallback<void(bool)> callback) {
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
++  // A managed open may fail before its configuration validates. Allow the
++  // native controller to retire that loaded Profile without deleting its data.
++  const bool failed_managed_open =
++      base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      !path.ReferencesParent() && path.DirName() == user_data_dir_ &&
++      path.BaseName().AsUTF8Unsafe().starts_with("Panda-");
++  if (!content::panda::GetSpaceConfig(path).enabled && !failed_managed_open) {
++    std::move(callback).Run(false); return;
++  }
++  auto pending = profiles_pending_destruction_.find(path);
++  if (pending != profiles_pending_destruction_.end()) {
++    pending->second.push_back(base::BindOnce(std::move(callback), true));
++    return;
++  }
++  auto* info = GetProfileInfoByPath(path);
++  if (!info) { std::move(callback).Run(true); return; }
++  auto* profile = info->GetCreatedProfile();
++  if (!profile) { std::move(callback).Run(false); return; }
++  bool has_window = false;
++  GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* browser) {
++    if (browser->GetProfile() == profile) has_window = true;
++    return !has_window;
++  });
++  if (has_window || IsRegisteredAsEphemeral(&GetProfileAttributesStorage(), path) ||
++      IsProfileDirectoryMarkedForDeletion(path)) {
++    std::move(callback).Run(false); return;
++  }
++  info->keep_alives[ProfileKeepAliveOrigin::kWaitingForFirstBrowserWindow] = 0;
++  if (GetTotalRefCount(info->keep_alives) != 0) {
++    std::move(callback).Run(false); return;
++  }
++  profiles_pending_destruction_[path].push_back(
++      base::BindOnce(std::move(callback), true));
++  UnloadProfile(path);
++#else
++  std::move(callback).Run(false);
++#endif
++}
++
+ void ProfileManager::AutoloadProfiles() {
+   // If running in the background is disabled for the browser, do not autoload
+   // any profiles.
+diff --git a/chrome/browser/profiles/profile_manager.h b/chrome/browser/profiles/profile_manager.h
+--- a/chrome/browser/profiles/profile_manager.h
++++ b/chrome/browser/profiles/profile_manager.h
+@@ -333,6 +333,11 @@
+   DeleteProfileHelper& GetDeleteProfileHelper();
+ #endif
+ 
++  // Unloads an idle managed Profile without deleting its data. The callback is
++  // delivered only after ProfileDestroyer completes; false means still busy.
++  void UnloadPandaProfile(const base::FilePath& path,
++                         base::OnceCallback<void(bool)> callback);
++
+   // Autoloads profiles if they are running background apps.
+   void AutoloadProfiles();
+ 
+diff --git a/chrome/browser/ui/views/frame/panda_space_devtools.h b/chrome/browser/ui/views/frame/panda_space_devtools.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_devtools.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_DEVTOOLS_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_DEVTOOLS_H_
++
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_socket_factory.h"
++#include "net/base/net_errors.h"
++#include "net/log/net_log_source.h"
++#include "net/socket/tcp_server_socket.h"
++
++class PandaProfileDevToolsSocketFactory final
++    : public content::DevToolsSocketFactory {
++ public:
++  explicit PandaProfileDevToolsSocketFactory(int port) : port_(port) {}
++ private:
++  std::unique_ptr<net::ServerSocket> CreateForHttpServer() override {
++    auto socket = std::make_unique<net::TCPServerSocket>(nullptr, net::NetLogSource());
++    if (socket->ListenWithAddressAndPort("127.0.0.1", port_, 10) == net::OK)
++      return socket;
++    return nullptr;
++  }
++  std::unique_ptr<net::ServerSocket> CreateForTethering(std::string*) override {
++    return nullptr;
++  }
++  const int port_;
++};
++
++inline void PandaStartProfileEndpoint(Profile* profile, int requested_port) {
++  if (requested_port <= 0 || requested_port > 65535) return;
++  content::DevToolsAgentHost::StartRemoteDebuggingServerForBrowserContext(
++      std::make_unique<PandaProfileDevToolsSocketFactory>(requested_port),
++      profile, profile->GetPath());
++}
++#endif
+diff --git a/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+@@ -0,0 +1,13 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile_manager.h"
++
++inline void PandaCloseManagedProfile(const base::FilePath& path,
++                                    base::OnceCallback<void(bool)> callback) {
++  auto* manager = g_browser_process->profile_manager();
++  if (!manager) { std::move(callback).Run(false); return; }
++  manager->UnloadPandaProfile(path, std::move(callback));
++}
++#endif
+diff --git a/content/browser/devtools/browser_devtools_agent_host.cc b/content/browser/devtools/browser_devtools_agent_host.cc
+--- a/content/browser/devtools/browser_devtools_agent_host.cc
++++ b/content/browser/devtools/browser_devtools_agent_host.cc
+@@ -237,8 +237,10 @@
+ #ifdef ENABLE_BLUETOOTH_EMULATION
+   session->CreateAndAddHandler<protocol::BluetoothEmulationHandler>();
+ #endif
+-  session->CreateAndAddHandler<protocol::BrowserHandler>(
++  auto* browser_handler = session->CreateAndAddHandler<protocol::BrowserHandler>(
+       session->GetClient()->MayWriteLocalFiles());
++  browser_handler->SetPandaBrowserContext(
++      session->GetClient()->GetBrowserContextForPandaSpace());
+ #if BUILDFLAG(USE_VIZ_DEBUGGER)
+   session->CreateAndAddHandler<protocol::VisualDebuggerHandler>();
+ #endif
+diff --git a/content/browser/devtools/devtools_agent_host_impl.cc b/content/browser/devtools/devtools_agent_host_impl.cc
+--- a/content/browser/devtools/devtools_agent_host_impl.cc
++++ b/content/browser/devtools/devtools_agent_host_impl.cc
+@@ -34,6 +34,8 @@
+ #include "content/browser/devtools/worker_or_worklet_devtools_agent_host.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/browser_context.h"
++#include "base/supports_user_data.h"
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/devtools_external_agent_proxy_delegate.h"
+ #include "content/public/browser/devtools_manager_delegate.h"
+@@ -74,6 +76,12 @@
+       base::ObserverListReentrancyPolicy::kAllowReentrancyUntriaged>::Unchecked>
+       instance;
+   return *instance;
++}
++
++constexpr char kPandaHandlerKey[] = "PandaProfileDevTools";
++std::map<std::string, BrowserContext*>& PandaBrowserContexts() {
++  static base::NoDestructor<std::map<std::string, BrowserContext*>> contexts;
++  return *contexts;
+ }
+ 
+ std::unique_ptr<DevToolsHttpHandler>& GetDevToolsHttpHandler() {
+@@ -228,6 +236,41 @@
+ }
+ 
+ // static
++void DevToolsAgentHost::StartRemoteDebuggingServerForBrowserContext(
++    std::unique_ptr<DevToolsSocketFactory> socket_factory,
++    BrowserContext* context,
++    const base::FilePath& output_directory) {
++  class ScopedHandler final : public base::SupportsUserData::Data {
++   public:
++    explicit ScopedHandler(std::unique_ptr<DevToolsHttpHandler> handler)
++        : handler_(std::move(handler)) {}
++   private:
++    std::unique_ptr<DevToolsHttpHandler> handler_;
++  };
++  CHECK(context);
++  if (context->GetUserData(kPandaHandlerKey)) return;
++  auto* delegate = DevToolsManager::GetInstance()->delegate();
++  CHECK(delegate);
++  PandaBrowserContexts()[context->UniqueId()] = context;
++  context->SetUserData(kPandaHandlerKey, std::make_unique<ScopedHandler>(
++      std::make_unique<DevToolsHttpHandler>(delegate, std::move(socket_factory),
++          output_directory, base::FilePath(), RemoteDebuggingServerMode::kDefault,
++          context)));
++}
++
++// static
++void DevToolsAgentHost::StopRemoteDebuggingServerForBrowserContext(BrowserContext* context) {
++  PandaBrowserContexts().erase(context->UniqueId());
++  context->RemoveUserData(kPandaHandlerKey);
++}
++
++// static
++BrowserContext* DevToolsAgentHost::FindPandaSpaceBrowserContext(const std::string& id) {
++  auto it = PandaBrowserContexts().find(id);
++  return it == PandaBrowserContexts().end() ? nullptr : it->second;
++}
++
++// static
+ void DevToolsAgentHost::StartRemoteDebuggingPipeHandler(
+     base::OnceClosure on_disconnect) {
+   int read_fd = kReadFD;
+diff --git a/content/browser/devtools/devtools_http_handler.cc b/content/browser/devtools/devtools_http_handler.cc
+--- a/content/browser/devtools/devtools_http_handler.cc
++++ b/content/browser/devtools/devtools_http_handler.cc
+@@ -19,6 +19,10 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/json/json_writer.h"
++#include "base/json/json_reader.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/panda_space_config.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+@@ -328,11 +332,13 @@
+       scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+       ServerWrapper* server_wrapper,
+       int connection_id,
+-      scoped_refptr<DevToolsAgentHost> agent_host)
++      scoped_refptr<DevToolsAgentHost> agent_host,
++      BrowserContext* panda_context = nullptr)
+       : task_runner_(std::move(task_runner)),
+         server_wrapper_(server_wrapper),
+         connection_id_(connection_id),
+         agent_host_(agent_host) {
++    panda_context_ = panda_context;
+     DCHECK_CURRENTLY_ON(BrowserThread::UI);
+     // TODO(dgozman): handle return value of AttachClient.
+     agent_host_->AttachClient(this);
+@@ -347,6 +353,13 @@
+   std::string GetTypeForMetrics() override { return "RemoteDebugger"; }
+ 
+   bool MayAccessAllCookies() override { return true; }
++
++  BrowserContext* GetBrowserContextForPandaSpace() override {
++    return panda_context_;
++  }
++  bool MayAttachToRenderFrameHost(RenderFrameHost* frame) override {
++    return !panda_context_ || frame->GetBrowserContext() == panda_context_;
++  }
+ 
+   void AgentHostClosed(DevToolsAgentHost* agent_host) override {
+     DCHECK_CURRENTLY_ON(BrowserThread::UI);
+@@ -368,20 +381,172 @@
+                                base::span<const uint8_t> message) override {
+     DCHECK_CURRENTLY_ON(BrowserThread::UI);
+     DCHECK(agent_host == agent_host_.get());
++    std::string wire_message(message.begin(), message.end());
++    RewritePandaReply(&wire_message);
+     task_runner_->PostTask(
+         FROM_HERE,
+         base::BindOnce(&ServerWrapper::SendOverWebSocket,
+                        base::Unretained(server_wrapper_), connection_id_,
+-                       std::string(message.begin(), message.end())));
++                       std::move(wire_message)));
+   }
+ 
+   void OnMessage(base::span<const uint8_t> message) {
+     DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-    if (agent_host_)
+-      agent_host_->DispatchProtocolMessage(this, message);
++    if (!agent_host_) return;
++    if (panda_context_) {
++      auto command = base::JSONReader::ReadDict(
++          std::string_view(reinterpret_cast<const char*>(message.data()), message.size()),
++          base::JSON_PARSE_RFC);
++      if (!command) return;
++      const auto* method_value = command->FindString("method");
++      if (!method_value) return;
++      const std::string method = *method_value;
++      const auto request_id = command->FindInt("id");
++      const auto* session_value = command->FindString("sessionId");
++      const std::string session_id = session_value ? *session_value : "";
++      const auto request_key = std::make_pair(session_id, request_id.value_or(0));
++      auto reject = [&] {
++        if (request_id) SendPandaReply(*request_id, false, session_id);
++      };
++      static constexpr std::string_view forbidden[] = {
++          "Target.sendMessageToTarget", "Target.exposeDevToolsProtocol",
++          "Target.attachToBrowserTarget", "Target.createBrowserContext",
++          "Target.disposeBrowserContext", "Target.setRemoteLocations",
++          "Target.openDevTools", "Target.getDevToolsTarget"};
++      // Page sessions share the browser and GPU processes too. Do not expose
++      // process-wide tracing or memory-pressure controls through a Profile port.
++      if (std::ranges::contains(forbidden, method) ||
++          method.starts_with("Tracing.") ||
++          method == "Memory.getBrowserSamplingProfile" ||
++          method == "Memory.setPressureNotificationsSuppressed" ||
++          method == "Memory.simulatePressureNotification") {
++        reject(); return;
++      }
++      auto* params = command->FindDict("params");
++      if (!params) params = command->EnsureDict("params");
++      const auto* context_id = params->FindString("browserContextId");
++      if (context_id && *context_id != panda_context_->UniqueId()) {
++        reject(); return;
++      }
++      if (const auto* target_id = params->FindString("targetId")) {
++        auto target = DevToolsAgentHost::GetForId(*target_id);
++        if (!target || target->GetBrowserContext() != panda_context_) {
++          reject(); return;
++        }
++      }
++      if (method == "Browser.getVersion" && request_id)
++        panda_version_requests_.insert(request_key);
++      if (method == "Browser.close") {
++        if (request_id) SendPandaReply(*request_id, true, session_id);
++        std::set<std::string> targets;
++        for (auto& host : DevToolsAgentHost::GetOrCreateAll())
++          if (host->GetBrowserContext() == panda_context_ &&
++              (host->GetType() == DevToolsAgentHost::kTypePage ||
++               host->GetType() == DevToolsAgentHost::kTypeTab))
++            targets.insert(host->GetId());
++        GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce(
++            [](std::set<std::string> ids) {
++              for (const auto& id : ids) {
++                auto host = DevToolsAgentHost::GetForId(id);
++                if (host) host->Close();
++              }
++            }, std::move(targets)));
++        return;
++      }
++      // Browser commands can address the whole process even on page sessions.
++      // Permit only commands whose resource identity is checked here.
++      if (method.starts_with("Browser.")) {
++        static constexpr std::string_view allowed[] = {
++            "Browser.getVersion", "Browser.setDownloadBehavior",
++            "Browser.cancelDownload", "Browser.setPermission",
++            "Browser.grantPermissions", "Browser.resetPermissions",
++            "Browser.getWindowForTarget", "Browser.getWindowBounds",
++            "Browser.setWindowBounds"};
++        if (!std::ranges::contains(allowed, method)) { reject(); return; }
++        if (method == "Browser.getWindowForTarget") {
++          if (!params->FindString("targetId")) {
++            for (auto& host : DevToolsAgentHost::GetOrCreateAll()) {
++              if (host->GetBrowserContext() == panda_context_ &&
++                  host->GetType() == DevToolsAgentHost::kTypePage) {
++                params->Set("targetId", host->GetId()); break;
++              }
++            }
++            if (!params->FindString("targetId")) { reject(); return; }
++          }
++          if (request_id) panda_window_requests_.insert(request_key);
++        } else if (method == "Browser.getWindowBounds" ||
++                   method == "Browser.setWindowBounds") {
++          auto id = params->FindInt("windowId");
++          if (!id || !panda_windows_.contains(*id)) { reject(); return; }
++        } else if (method != "Browser.getVersion") {
++          params->Set("browserContextId", panda_context_->UniqueId());
++        }
++      }
++      if (!command->FindString("sessionId") &&
++          agent_host_->GetType() == DevToolsAgentHost::kTypeBrowser) {
++        static constexpr std::string_view allowed[] = {
++            "Target.setDiscoverTargets", "Target.setAutoAttach",
++            "Target.autoAttachRelated", "Target.getTargets",
++            "Target.getTargetInfo", "Target.attachToTarget",
++            "Target.detachFromTarget", "Target.createTarget",
++            "Target.closeTarget", "Target.activateTarget",
++            "Target.getBrowserContexts", "Target.sendMessageToTarget",
++            "Storage.getCookies", "Storage.setCookies", "Storage.clearCookies"};
++        if (!method.starts_with("Browser.") && !std::ranges::contains(allowed, method)) {
++          reject(); return;
++        }
++
++      }
++      if (method == "Storage.getCookies" || method == "Storage.setCookies" ||
++          method == "Storage.clearCookies")
++        params->Set("browserContextId", panda_context_->UniqueId());
++      std::string serialized;
++      if (!base::JSONWriter::Write(*command, &serialized)) return;
++      agent_host_->DispatchProtocolMessage(this, base::as_byte_span(serialized));
++      return;
++    }
++    agent_host_->DispatchProtocolMessage(this, message);
+   }
+ 
+  private:
++  void SendPandaReply(int id, bool success, const std::string& session_id) {
++    base::DictValue reply;
++    reply.Set("id", id);
++    if (!session_id.empty()) reply.Set("sessionId", session_id);
++    if (success) reply.Set("result", base::DictValue());
++    else reply.Set("error", base::DictValue().Set("code", -32000).Set(
++        "message", "Command is outside this Panda instance"));
++    std::string json;
++    base::JSONWriter::Write(reply, &json);
++    DispatchProtocolMessage(agent_host_.get(), base::as_byte_span(json));
++  }
++  void RewritePandaReply(std::string* message) {
++    if (!panda_context_ ||
++        (panda_window_requests_.empty() && panda_version_requests_.empty())) return;
++    auto reply = base::JSONReader::ReadDict(*message, base::JSON_PARSE_RFC);
++    if (!reply) return;
++    auto id = reply->FindInt("id");
++    if (!id) return;
++    const auto* session = reply->FindString("sessionId");
++    const auto request_key = std::make_pair(session ? *session : "", *id);
++    if (panda_window_requests_.erase(request_key)) {
++      if (const auto* result = reply->FindDict("result"))
++        if (auto window = result->FindInt("windowId")) panda_windows_.insert(*window);
++    }
++    if (panda_version_requests_.erase(request_key)) {
++      if (auto* result = reply->FindDict("result")) {
++        const auto& config = panda::GetSpaceConfig(panda_context_->GetPath());
++        if (const auto* ua = config.switches.FindString("user-agent")) {
++          result->Set("userAgent", *ua);
++          base::JSONWriter::Write(*reply, message);
++        }
++      }
++    }
++  }
++  raw_ptr<BrowserContext> panda_context_ = nullptr;
++  std::set<std::pair<std::string, int>> panda_window_requests_;
++  std::set<std::pair<std::string, int>> panda_version_requests_;
++  std::set<int> panda_windows_;
+   const scoped_refptr<base::SingleThreadTaskRunner> task_runner_;
+   const raw_ptr<ServerWrapper> server_wrapper_;
+   const int connection_id_;
+@@ -394,6 +559,11 @@
+ }
+ 
+ // DevToolsHttpHandler -------------------------------------------------------
++
++bool DevToolsHttpHandler::IsPandaTargetAllowed(DevToolsAgentHost* host) const {
++  return !panda_browser_context_ ||
++      (host && host->GetBrowserContext() == panda_browser_context_);
++}
+ 
+ net::IPEndPoint DevToolsHttpHandler::GetServerIpAddress() const {
+   if (server_ip_address_) {
+@@ -619,7 +789,13 @@
+     version.Set("Protocol-Version", DevToolsAgentHost::GetProtocolVersion());
+     version.Set("WebKit-Version", GetWebKitVersion());
+     version.Set("Browser", GetContentClient()->browser()->GetProduct());
+-    version.Set("User-Agent", GetContentClient()->browser()->GetUserAgent());
++    std::string user_agent = GetContentClient()->browser()->GetUserAgent();
++    if (panda_browser_context_) {
++      const auto& config = panda::GetSpaceConfig(panda_browser_context_->GetPath());
++      if (const auto* value = config.switches.FindString("user-agent"))
++        user_agent = *value;
++    }
++    version.Set("User-Agent", user_agent);
+     version.Set("V8-Version", V8_VERSION_STRING);
+     std::string host = info.GetHeaderValue("host");
+     version.Set(
+@@ -650,6 +826,9 @@
+                                           : DevToolsManagerDelegate::kFrame)
+             : DevToolsAgentHost::GetOrCreateAll();
+ 
++    std::erase_if(list, [this](const auto& host) {
++      return !IsPandaTargetAllowed(host.get());
++    });
+     RespondToJsonList(connection_id, info.GetHeaderValue("host"),
+                       std::move(list), for_tab);
+     return;
+@@ -674,10 +853,12 @@
+     // TODO(dsv): Remove for "for_tab" support once DevTools Frontend
+     // no longer needs it for e2e tests
+     scoped_refptr<DevToolsAgentHost> agent_host =
+-        delegate_->CreateNewTarget(url,
+-                                   for_tab ? DevToolsManagerDelegate::kTab
+-                                           : DevToolsManagerDelegate::kFrame,
+-                                   /*new_window=*/false);
++        panda_browser_context_
++            ? delegate_->CreateNewTargetForPandaSpace(panda_browser_context_, url,
++                  for_tab ? DevToolsManagerDelegate::kTab : DevToolsManagerDelegate::kFrame)
++            : delegate_->CreateNewTarget(url,
++                  for_tab ? DevToolsManagerDelegate::kTab : DevToolsManagerDelegate::kFrame,
++                  /*new_window=*/false);
+     if (!agent_host) {
+       SendJson(connection_id, net::HTTP_INTERNAL_SERVER_ERROR, std::nullopt,
+                "Could not create new page");
+@@ -692,7 +873,7 @@
+   if (command == "activate" || command == "close") {
+     scoped_refptr<DevToolsAgentHost> agent_host =
+         DevToolsAgentHost::GetForId(target_id);
+-    if (!agent_host) {
++    if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+       SendJson(connection_id, net::HTTP_NOT_FOUND, std::nullopt,
+                "No such target id: " + target_id);
+       return;
+@@ -803,7 +984,7 @@
+     connection_to_client_[connection_id] =
+         std::make_unique<DevToolsAgentHostClientImpl>(
+             thread_->task_runner(), server_wrapper_.get(), connection_id,
+-            browser_agent);
++            browser_agent, panda_browser_context_);
+     AcceptWebSocket(connection_id, request);
+   } else {
+     Send403(connection_id, "Connection rejected");
+@@ -856,7 +1037,7 @@
+     connection_to_client_[connection_id] =
+         std::make_unique<DevToolsAgentHostClientImpl>(
+             thread_->task_runner(), server_wrapper_.get(), connection_id,
+-            browser_agent);
++            browser_agent, panda_browser_context_);
+     AcceptWebSocket(connection_id, request);
+     return;
+   }
+@@ -870,14 +1051,15 @@
+   std::string target_id = request.path.substr(strlen(kPageUrlPrefix));
+   scoped_refptr<DevToolsAgentHost> agent =
+       DevToolsAgentHost::GetForId(target_id);
+-  if (!agent) {
++  if (!agent || !IsPandaTargetAllowed(agent.get())) {
+     Send500(connection_id, "No such target id: " + target_id);
+     return;
+   }
+ 
+   connection_to_client_[connection_id] =
+       std::make_unique<DevToolsAgentHostClientImpl>(
+-          thread_->task_runner(), server_wrapper_.get(), connection_id, agent);
++          thread_->task_runner(), server_wrapper_.get(), connection_id, agent,
++          panda_browser_context_);
+ 
+   AcceptWebSocket(connection_id, request);
+ }
+@@ -904,8 +1086,9 @@
+     std::unique_ptr<DevToolsSocketFactory> socket_factory,
+     const base::FilePath& output_directory,
+     const base::FilePath& debug_frontend_dir,
+-    DevToolsAgentHost::RemoteDebuggingServerMode mode)
+-    : mode_(mode), delegate_(delegate) {
++    DevToolsAgentHost::RemoteDebuggingServerMode mode,
++    BrowserContext* panda_browser_context)
++    : panda_browser_context_(panda_browser_context), mode_(mode), delegate_(delegate) {
+   browser_guid_ =
+       delegate_->IsBrowserTargetDiscoverable()
+           ? kBrowserUrlPrefix
+diff --git a/content/browser/devtools/devtools_http_handler.h b/content/browser/devtools/devtools_http_handler.h
+--- a/content/browser/devtools/devtools_http_handler.h
++++ b/content/browser/devtools/devtools_http_handler.h
+@@ -56,7 +56,8 @@
+       const base::FilePath& active_port_output_directory,
+       const base::FilePath& debug_frontend_dir,
+       DevToolsAgentHost::RemoteDebuggingServerMode mode =
+-          DevToolsAgentHost::RemoteDebuggingServerMode::kDefault);
++          DevToolsAgentHost::RemoteDebuggingServerMode::kDefault,
++      BrowserContext* panda_browser_context = nullptr);
+ 
+   DevToolsHttpHandler(const DevToolsHttpHandler&) = delete;
+   DevToolsHttpHandler& operator=(const DevToolsHttpHandler&) = delete;
+@@ -121,6 +122,9 @@
+       scoped_refptr<DevToolsAgentHost> agent_host,
+       const std::string& host);
+ 
++  bool IsPandaTargetAllowed(DevToolsAgentHost* host) const;
++
++  raw_ptr<BrowserContext> panda_browser_context_;
+   DevToolsAgentHost::RemoteDebuggingServerMode mode_;
+   std::set<std::string> remote_allow_origins_;
+   // The thread used by the devtools handler to run server socket.
+diff --git a/content/browser/devtools/protocol/browser_handler.cc b/content/browser/devtools/protocol/browser_handler.cc
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -378,6 +378,10 @@
+   }
+ 
+   std::string context_id = browser_context_id.value();
++  if (auto* context = DevToolsAgentHost::FindPandaSpaceBrowserContext(context_id)) {
++    *browser_context = context;
++    return Response::Success();
++  }
+   for (auto* context : delegate->GetBrowserContexts()) {
+     if (context->UniqueId() == context_id) {
+       *browser_context = context;
+@@ -799,7 +803,8 @@
+ 
+ void BrowserHandler::DownloadWillBegin(FrameTreeNode* ftn,
+                                        download::DownloadItem* item) {
+-  if (!download_events_enabled_)
++  if (!download_events_enabled_ || (panda_browser_context_ &&
++      ftn->current_frame_host()->GetBrowserContext() != panda_browser_context_))
+     return;
+   const std::u16string likely_filename = net::GetSuggestedFilename(
+       item->GetURL(), item->GetContentDisposition(), std::string(),
+diff --git a/content/browser/devtools/protocol/browser_handler.h b/content/browser/devtools/protocol/browser_handler.h
+--- a/content/browser/devtools/protocol/browser_handler.h
++++ b/content/browser/devtools/protocol/browser_handler.h
+@@ -39,6 +39,8 @@
+       BrowserContext** browser_context);
+ 
+   static std::vector<BrowserHandler*> ForAgentHost(DevToolsAgentHostImpl* host);
++
++  void SetPandaBrowserContext(BrowserContext* context) { panda_browser_context_ = context; }
+ 
+   void Wire(UberDispatcher* dispatcher) override;
+ 
+@@ -133,6 +135,7 @@
+   std::unique_ptr<Browser::Frontend> frontend_;
+   base::flat_set<std::string> contexts_with_overridden_permissions_;
+   base::flat_set<std::string> contexts_with_overridden_downloads_;
++  raw_ptr<BrowserContext> panda_browser_context_ = nullptr;
+   bool download_events_enabled_;
+   const bool allow_set_download_behavior_;
+   base::flat_set<raw_ptr<download::DownloadItem, CtnExperimental>>
+diff --git a/content/browser/devtools/protocol/storage_handler.cc b/content/browser/devtools/protocol/storage_handler.cc
+--- a/content/browser/devtools/protocol/storage_handler.cc
++++ b/content/browser/devtools/protocol/storage_handler.cc
+@@ -966,17 +966,19 @@
+ Response StorageHandler::FindStoragePartition(
+     const std::optional<std::string>& browser_context_id,
+     StoragePartition** storage_partition) {
+-  if (browser_context_id.has_value() &&
+-      host_->GetType() != DevToolsAgentHost::kTypeBrowser) {
+-    return Response::InvalidParams(
+-        "browserContextId is only allowed for Browser target");
+-  }
+-
+-  BrowserContext* browser_context = nullptr;
+-  Response response =
+-      BrowserHandler::FindBrowserContext(browser_context_id, &browser_context);
+-  if (!response.IsSuccess()) {
+-    return response;
++  BrowserContext* browser_context = client_->GetBrowserContextForPandaSpace();
++  if (browser_context) {
++    if (browser_context_id && *browser_context_id != browser_context->UniqueId())
++      return Response::ServerError("Browser context is outside this Panda instance");
++  } else {
++    if (browser_context_id.has_value() &&
++        host_->GetType() != DevToolsAgentHost::kTypeBrowser) {
++      return Response::InvalidParams(
++          "browserContextId is only allowed for Browser target");
++    }
++    Response response =
++        BrowserHandler::FindBrowserContext(browser_context_id, &browser_context);
++    if (!response.IsSuccess()) return response;
+   }
+   *storage_partition = browser_context->GetDefaultStoragePartition();
+   if (!*storage_partition) {
+diff --git a/content/browser/devtools/protocol/target_handler.cc b/content/browser/devtools/protocol/target_handler.cc
+--- a/content/browser/devtools/protocol/target_handler.cc
++++ b/content/browser/devtools/protocol/target_handler.cc
+@@ -618,6 +618,12 @@
+   }
+ 
+   bool IsTrusted() override { return GetRootClient()->IsTrusted(); }
++  BrowserContext* GetBrowserContextForPandaSpace() override {
++    return GetRootClient()->GetBrowserContextForPandaSpace();
++  }
++  bool MayAttachToRenderFrameHost(RenderFrameHost* frame) override {
++    return GetRootClient()->MayAttachToRenderFrameHost(frame);
++  }
+ 
+   bool MayReadLocalFiles() override {
+     return GetRootClient()->MayReadLocalFiles();
+@@ -744,6 +750,15 @@
+       auto_attacher_(auto_attacher) {}
+ 
+ TargetHandler::~TargetHandler() = default;
++
++BrowserContext* TargetHandler::PandaBrowserContext() const {
++  return root_session_->GetClient()->GetBrowserContextForPandaSpace();
++}
++
++bool TargetHandler::IsPandaTargetAllowed(DevToolsAgentHost* host) const {
++  auto* context = PandaBrowserContext();
++  return !context || (host && host->GetBrowserContext() == context);
++}
+ 
+ // static
+ std::vector<TargetHandler*> TargetHandler::ForAgentHost(
+@@ -841,7 +856,7 @@
+ 
+ TargetHandler::Session* TargetHandler::FindWaitingSession(
+     DevToolsAgentHost* host) {
+-  if (!host) {
++  if (!host || !IsPandaTargetAllowed(host)) {
+     return nullptr;
+   }
+   auto it = auto_attached_sessions_.find(host);
+@@ -906,7 +921,7 @@
+                                bool waiting_for_debugger) {
+   DCHECK(host);
+   DCHECK(auto_attach_target_filter_);
+-  if (!auto_attach_target_filter_->Match(*host)) {
++  if (!IsPandaTargetAllowed(host) || !auto_attach_target_filter_->Match(*host)) {
+     return false;
+   }
+   if (auto_attached_sessions_.contains(host)) {
+@@ -988,7 +1003,7 @@
+   DCHECK(!auto_attach_related_targets_.empty());
+   auto* host = RenderFrameDevToolsAgentHost::GetFor(
+       navigation_request->frame_tree_node());
+-  if (!host) {
++  if (!host || !IsPandaTargetAllowed(host)) {
+     return false;
+   }
+   auto it = auto_attach_related_targets_.find(host->auto_attacher());
+@@ -1107,7 +1122,7 @@
+   }
+   scoped_refptr<DevToolsAgentHostImpl> host =
+       DevToolsAgentHostImpl::GetForId(targetId);
+-  if (!host) {
++  if (!host || !IsPandaTargetAllowed(host.get())) {
+     callback->sendFailure(Response::InvalidParams(kTargetNotFound));
+     return;
+   }
+@@ -1154,7 +1169,7 @@
+   // TODO(dgozman): only allow reported hosts.
+   scoped_refptr<DevToolsAgentHost> agent_host =
+       DevToolsAgentHost::GetForId(target_id);
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return Response::InvalidParams(kTargetNotFound);
+   }
+   *out_session_id =
+@@ -1163,7 +1178,7 @@
+ }
+ 
+ Response TargetHandler::AttachToBrowserTarget(std::string* out_session_id) {
+-  if (access_mode_ != AccessMode::kBrowser) {
++  if (access_mode_ != AccessMode::kBrowser || PandaBrowserContext()) {
+     return Response::ServerError(kNotAllowedError);
+   }
+   scoped_refptr<DevToolsAgentHost> agent_host =
+@@ -1215,7 +1230,9 @@
+   // TODO(dgozman): only allow reported hosts.
+   scoped_refptr<DevToolsAgentHost> agent_host(
+       DevToolsAgentHost::GetForId(target_id));
+-  if (!agent_host) {
++  if (!agent_host || (!IsPandaTargetAllowed(agent_host.get()) &&
++      !(PandaBrowserContext() && target_id == owner_target_id_ &&
++        agent_host->GetType() == DevToolsAgentHost::kTypeBrowser))) {
+     return Response::InvalidParams(kTargetNotFound);
+   }
+   *target_info = BuildTargetInfo(agent_host.get());
+@@ -1229,7 +1246,7 @@
+   // TODO(dgozman): only allow reported hosts.
+   scoped_refptr<DevToolsAgentHost> agent_host(
+       DevToolsAgentHost::GetForId(target_id));
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return Response::InvalidParams(kTargetNotFound);
+   }
+   agent_host->Activate();
+@@ -1240,7 +1257,7 @@
+                                     bool* out_success) {
+   scoped_refptr<DevToolsAgentHost> agent_host =
+       DevToolsAgentHost::GetForId(target_id);
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return Response::InvalidParams(kTargetNotFound);
+   }
+   if (access_mode_ == AccessMode::kAutoAttachOnly) {
+@@ -1268,7 +1285,7 @@
+   }
+   scoped_refptr<DevToolsAgentHost> agent_host =
+       DevToolsAgentHost::GetForId(target_id);
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     callback->sendFailure(Response::InvalidParams(kTargetNotFound));
+     return;
+   }
+@@ -1314,6 +1331,21 @@
+     return Response::ServerError(kNotAllowedError);
+   }
+ 
++  if (auto* context = PandaBrowserContext()) {
++    if (browser_context_id && *browser_context_id != context->UniqueId())
++      return Response::ServerError(kNotAllowedError);
++    if (hidden.value_or(false)) return Response::ServerError(kNotAllowedError);
++    auto* delegate = DevToolsManager::GetInstance()->delegate();
++    auto host = delegate ? delegate->CreateNewTargetForPandaSpace(
++        context, GURL(url.empty() ? url::kAboutBlankURL : url),
++        for_tab.value_or(session_mode_ == DevToolsSession::Mode::kSupportsTabTarget)
++            ? DevToolsManagerDelegate::kTab : DevToolsManagerDelegate::kFrame)
++        : nullptr;
++    if (!host) return Response::ServerError("Could not create instance target");
++    *out_target_id = host->GetId();
++    return Response::Success();
++  }
++
+   GURL gurl(url);
+   if (gurl.is_empty()) {
+     gurl = GURL(url::kAboutBlankURL);
+@@ -1367,7 +1399,7 @@
+           : DevToolsManagerDelegate::kFrame;
+   scoped_refptr<DevToolsAgentHost> agent_host =
+       delegate->CreateNewTarget(gurl, target_type, new_window.value_or(false));
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return Response::ServerError("Not supported");
+   }
+   *out_target_id = agent_host->GetId();
+@@ -1389,7 +1421,7 @@
+   DCHECK(effective_filter);
+   *target_infos = std::make_unique<protocol::Array<Target::TargetInfo>>();
+   for (const auto& host : DevToolsAgentHost::GetOrCreateAll()) {
+-    if (effective_filter->Match(*host)) {
++    if (IsPandaTargetAllowed(host.get()) && effective_filter->Match(*host)) {
+ #if !BUILDFLAG(IS_ANDROID)
+       // Do not return initial WebUI as the DevTools targets.
+       // TODO(crbug.com/444358999): consider adding this into the `filter` when
+@@ -1413,7 +1445,7 @@
+ void TargetHandler::DevToolsAgentHostCreated(DevToolsAgentHost* host) {
+   DCHECK(discover());
+   DCHECK(host);
+-  if (!discover_target_filter_->Match(*host)) {
++  if (!IsPandaTargetAllowed(host) || !discover_target_filter_->Match(*host)) {
+     return;
+   }
+   // If we start discovering late, all existing agent hosts will be reported,
+@@ -1464,6 +1496,9 @@
+     std::unique_ptr<protocol::Array<String>>
+         in_originsToGrantUniversalNetworkAccess,
+     std::unique_ptr<CreateBrowserContextCallback> callback) {
++  if (PandaBrowserContext()) {
++    callback->sendFailure(Response::ServerError(kNotAllowedError)); return;
++  }
+   if (access_mode_ != AccessMode::kBrowser) {
+     callback->sendFailure(Response::ServerError(kNotAllowedError));
+     return;
+@@ -1551,6 +1586,11 @@
+     return Response::ServerError(
+         "Browser context management is not supported.");
+   }
++  if (auto* context = PandaBrowserContext()) {
++    *browser_context_ids = std::make_unique<protocol::Array<protocol::String>>();
++    *default_browser_context_id = context->UniqueId();
++    return Response::Success();
++  }
+   std::vector<BrowserContext*> contexts =
+       delegate->GetBrowserContexts();
+   *browser_context_ids = std::make_unique<protocol::Array<protocol::String>>();
+@@ -1568,6 +1608,9 @@
+ void TargetHandler::DisposeBrowserContext(
+     const std::string& context_id,
+     std::unique_ptr<DisposeBrowserContextCallback> callback) {
++  if (PandaBrowserContext()) {
++    callback->sendFailure(Response::ServerError(kNotAllowedError)); return;
++  }
+   if (access_mode_ != AccessMode::kBrowser) {
+     callback->sendFailure(Response::ServerError(kNotAllowedError));
+     return;
+@@ -1636,7 +1679,7 @@
+ void TargetHandler::AddWorkerThrottle(
+     DevToolsAgentHost* agent_host,
+     scoped_refptr<DevToolsThrottleHandle> throttle_handle) {
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host)) {
+     return;
+   }
+ 
+@@ -1657,7 +1700,7 @@
+   scoped_refptr<DevToolsAgentHostImpl> agent_host =
+       DevToolsAgentHostImpl::GetForId(target_id);
+ 
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return protocol::Response::InvalidParams(kTargetNotFound);
+   }
+ 
+@@ -1678,7 +1721,7 @@
+   scoped_refptr<DevToolsAgentHostImpl> agent_host =
+       DevToolsAgentHostImpl::GetForId(target_id);
+ 
+-  if (!agent_host) {
++  if (!agent_host || !IsPandaTargetAllowed(agent_host.get())) {
+     return protocol::Response::InvalidParams(kTargetNotFound);
+   }
+ 
+diff --git a/content/browser/devtools/protocol/target_handler.h b/content/browser/devtools/protocol/target_handler.h
+--- a/content/browser/devtools/protocol/target_handler.h
++++ b/content/browser/devtools/protocol/target_handler.h
+@@ -154,6 +154,9 @@
+                          scoped_refptr<DevToolsThrottleHandle> throttle_handle);
+ 
+  private:
++  BrowserContext* PandaBrowserContext() const;
++  bool IsPandaTargetAllowed(DevToolsAgentHost* host) const;
++
+   class Session;
+   class Throttle;
+   class RequestThrottle;
+diff --git a/content/browser/devtools/render_frame_devtools_agent_host.cc b/content/browser/devtools/render_frame_devtools_agent_host.cc
+--- a/content/browser/devtools/render_frame_devtools_agent_host.cc
++++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
+@@ -362,6 +362,8 @@
+   auto* browser_handler =
+       session->CreateAndAddHandler<protocol::BrowserHandler>(
+           session->GetClient()->MayWriteLocalFiles());
++  browser_handler->SetPandaBrowserContext(
++      session->GetClient()->GetBrowserContextForPandaSpace());
+   session->CreateAndAddHandler<protocol::DeviceAccessHandler>();
+   session->CreateAndAddHandler<protocol::DeviceOrientationHandler>();
+   session->CreateAndAddHandler<protocol::DOMHandler>(
+diff --git a/content/public/browser/devtools_agent_host.h b/content/public/browser/devtools_agent_host.h
+--- a/content/public/browser/devtools_agent_host.h
++++ b/content/public/browser/devtools_agent_host.h
+@@ -155,6 +155,13 @@
+       const base::FilePath& active_port_output_directory,
+       const base::FilePath& debug_frontend_dir,
+       RemoteDebuggingServerMode mode = RemoteDebuggingServerMode::kDefault);
++  // A native loopback endpoint whose lifetime and targets belong to one context.
++  static void StartRemoteDebuggingServerForBrowserContext(
++      std::unique_ptr<DevToolsSocketFactory> server_socket_factory,
++      BrowserContext* browser_context,
++      const base::FilePath& active_port_output_directory);
++  static void StopRemoteDebuggingServerForBrowserContext(BrowserContext* context);
++  static BrowserContext* FindPandaSpaceBrowserContext(const std::string& id);
+   static void StopRemoteDebuggingServer();
+   // Returns the address of the remote debugging server, if started.
+   // Returns empty string if server is not started.
+diff --git a/content/public/browser/devtools_agent_host_client.h b/content/public/browser/devtools_agent_host_client.h
+--- a/content/public/browser/devtools_agent_host_client.h
++++ b/content/public/browser/devtools_agent_host_client.h
+@@ -15,6 +15,7 @@
+ namespace content {
+ 
+ class DevToolsAgentHost;
++class BrowserContext;
+ class RenderFrameHost;
+ 
+ // DevToolsAgentHostClient can attach to a DevToolsAgentHost and start
+@@ -44,6 +45,9 @@
+   // client is allowed to discover other DevTools targets and generally
+   // manipulate browser altogether.
+   virtual bool IsTrusted();
++
++  // Non-null only for a Panda instance endpoint. Inherited by child sessions.
++  virtual BrowserContext* GetBrowserContextForPandaSpace() { return nullptr; }
+ 
+   // Returns true if the client has unrestricted access to all cookies
+   // (i.e., MayAttachToURL() returns true for all possible cookie domains).
+diff --git a/content/public/browser/devtools_manager_delegate.cc b/content/public/browser/devtools_manager_delegate.cc
+--- a/content/public/browser/devtools_manager_delegate.cc
++++ b/content/public/browser/devtools_manager_delegate.cc
+@@ -69,6 +69,11 @@
+   return nullptr;
+ }
+ 
++scoped_refptr<DevToolsAgentHost> DevToolsManagerDelegate::CreateNewTargetForPandaSpace(
++    BrowserContext* context, const GURL& url, TargetType target_type) {
++  return nullptr;
++}
++
+ std::vector<BrowserContext*> DevToolsManagerDelegate::GetBrowserContexts() {
+   return std::vector<BrowserContext*>();
+ }
+diff --git a/content/public/browser/devtools_manager_delegate.h b/content/public/browser/devtools_manager_delegate.h
+--- a/content/public/browser/devtools_manager_delegate.h
++++ b/content/public/browser/devtools_manager_delegate.h
+@@ -113,6 +113,10 @@
+   virtual scoped_refptr<DevToolsAgentHost>
+   CreateNewTarget(const GURL& url, TargetType target_type, bool new_window);
+ 
++  // Creates a background target in an explicitly scoped native context.
++  virtual scoped_refptr<DevToolsAgentHost> CreateNewTargetForPandaSpace(
++      BrowserContext* context, const GURL& url, TargetType target_type);
++
+   // Get all live browser contexts created by CreateBrowserContext() method.
+   virtual std::vector<BrowserContext*> GetBrowserContexts();
+ 

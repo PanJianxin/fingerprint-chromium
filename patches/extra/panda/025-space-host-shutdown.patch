@@ -1,0 +1,51 @@
+diff --git a/chrome/browser/panda_native_control.h b/chrome/browser/panda_native_control.h
+--- a/chrome/browser/panda_native_control.h
++++ b/chrome/browser/panda_native_control.h
+@@ -34,6 +34,9 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "chrome/browser/browser_process.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/download/download_core_service.h"
++#endif
+ #include "chrome/browser/lifetime/application_lifetime.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -298,7 +301,7 @@
+                                     .Set("params",std::move(params)));
+   }
+   void Receive(std::string text) {
+-    if (stopping_) return;
++    if (stopping_ || shutdown_requested_) return;
+     auto request=base::JSONReader::ReadDict(text,base::JSON_PARSE_RFC);
+     if (!request) { Shutdown(); return; }
+     auto* id=request->Find("id");
+@@ -309,6 +312,7 @@
+     if (!id || !method) { Shutdown(); return; }
+     if (*method == "openInstance") { Open(id->Clone(),*params); return; }
+     if (*method == "shutdown") {
++      shutdown_requested_ = true;
+       Reply(id->Clone(),base::DictValue());
+       base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+           FROM_HERE,base::BindOnce(&Controller::Shutdown,weak_.GetWeakPtr()),
+@@ -527,9 +531,20 @@
+     PandaSetSpaceActionHandler({});
+     channel_->Disconnect();
+     observation_.Reset();
++#if BUILDFLAG(IS_MAC)
++    // AppController asks synchronously about blocking downloads even in a
++    // silent quit. The private channel is already closed, so no controller can
++    // answer that modal. Only the explicit whole-host shutdown requests this.
++    if (shutdown_requested_ && g_browser_process &&
++        g_browser_process->profile_manager()) {
++      DownloadCoreService::CancelAllDownloads(
++          DownloadCoreService::CancelDownloadsTrigger::kShutdown);
++    }
++#endif
+     keep_alive_.reset();
+     chrome::ExitIgnoreUnloadHandlers();
+   }
++  bool shutdown_requested_ = false;
+   bool stopping_=false;
+   std::unique_ptr<ScopedKeepAlive> keep_alive_;
+   scoped_refptr<Channel> channel_;

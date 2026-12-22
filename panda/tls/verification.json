@@ -1,0 +1,30 @@
+{
+  "componentHandshakePassed": true,
+  "fixedFieldsStable": true,
+  "alpn": [
+    "http/1.1",
+    "h2"
+  ],
+  "groups": [
+    29,
+    23
+  ],
+  "signatureAlgorithms": [
+    2052,
+    1027
+  ],
+  "tls12CipherOrder": [
+    49199,
+    49195
+  ],
+  "greaseDisabled": true,
+  "tls13NotOffered": true,
+  "verifiedTime": "2026-10-24T15:53:36.593924+00:00",
+  "chromiumVersion": "148.0.7778.215",
+  "upstreamCommit": "13b89eae304123f0710f2d33fd0816a2f61d7ffc",
+  "boringSSLRevision": "d8be2b4a71155bf82da092ef543176351eeb59ff",
+  "sourcePatchFuzz": 0,
+  "fullChromiumBuilt": false,
+  "realProxyBrowserVerified": false,
+  "patchSha256": "aa47b377c414c527ca62da9f6f90a61ddd69ca9e88612cf785eaa652628df920"
+}

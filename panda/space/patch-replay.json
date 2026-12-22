@@ -1,0 +1,673 @@
+{
+  "schemaVersion": 1,
+  "verifiedTime": "2026-10-26T17:21:51.362651+00:00",
+  "upstreamTag": "148.0.7778.215",
+  "upstreamCommit": "13b89eae304123f0710f2d33fd0816a2f61d7ffc",
+  "source": "Exact Chromium lite source archive; extracted all original files required by the patch series.",
+  "check": "The first 137 patches previously passed a full sequential check/apply replay. The new 012 patch passed check/apply and reverse-check in a two-file fixture copied from this round's saved pre012 source baseline. No fresh full 138-patch replay is claimed.",
+  "patchedSourceFilesCompared": 56,
+  "comparison": "012 mini replay matches the current Control and Host sources byte for byte. Control pre012 matches the published 011 replay; no earlier series patch modifies the Host file. Seven canonical Space headers match the current full source. Prior 006-011 full-replay evidence is retained separately.",
+  "patches": [
+    {
+      "path": "upstream-fixes/missing-dependencies.patch",
+      "sha256": "aec41a189a40552bd62f1276c350c9f896a3741f6e354ed59acf40d9b43a2392"
+    },
+    {
+      "path": "core/inox-patchset/0001-fix-building-without-safebrowsing.patch",
+      "sha256": "294c8cf03a01c7df200d4b06c5e88cd326f9d35918d1d690a86b695a13b531e9"
+    },
+    {
+      "path": "core/inox-patchset/0003-disable-autofill-download-manager.patch",
+      "sha256": "7b4b2200e5737ec5750b534f2036ac8b1fd3f9a9795a75af392ed84ea53bf0dc"
+    },
+    {
+      "path": "core/inox-patchset/0005-disable-default-extensions.patch",
+      "sha256": "e4b660352899d4189d461701f419c733cbccc4d0fe3525522ee79dad01f1acf7"
+    },
+    {
+      "path": "core/inox-patchset/0015-disable-update-pings.patch",
+      "sha256": "2d55af29e85ea1825930c1bf0ff79931a942450d9c5475ee6344c58c9e46debe"
+    },
+    {
+      "path": "core/inox-patchset/0021-disable-rlz.patch",
+      "sha256": "2332ddca1763e859a47cd373ba35399203c47fcab0414813fe38088d3063104a"
+    },
+    {
+      "path": "core/iridium-browser/safe_browsing-disable-incident-reporting.patch",
+      "sha256": "12d7a3afda955c0a328fdb1034affec74b6d8c7f81b07f66d9a9b6088c517ae6"
+    },
+    {
+      "path": "core/iridium-browser/safe_browsing-disable-reporting-of-safebrowsing-over.patch",
+      "sha256": "f065af0d2a7ab280876ad90f75e764eb2921d2db48bcea90fc831600cc31337e"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-crash-reporter.patch",
+      "sha256": "c63db30423fb339b38ea8ece86a735876f236cbd11788b34d4b176e783bfc7d4"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-google-host-detection.patch",
+      "sha256": "47c04825a732d1265f36e2b3a8029a2587cb195a414f56c468afab59486a1585"
+    },
+    {
+      "path": "core/ungoogled-chromium/replace-google-search-engine-with-nosearch.patch",
+      "sha256": "089d4b57bd6bff424a3b481bfe60662ac292b09a179e6beca790fc35a2f131e4"
+    },
+    {
+      "path": "core/ungoogled-chromium/toggle-translation-via-switch.patch",
+      "sha256": "30a4dbfc590e9dfbfe97e530823c98ffb9d88f39a24e3e99c70fa47973f308a6"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-untraceable-urls.patch",
+      "sha256": "febb342c492d09257e2e7a79059e0d87770f6f7d8ac14754c70732e4aa3174fc"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-profile-avatar-downloading.patch",
+      "sha256": "3f105601f1b15815bd14c7a6c0aaba8e9443c7239db97644cd36220859576a22"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-gcm.patch",
+      "sha256": "1a15a233c55149954c4e392ea387ce278a9defb3ae06a8107bbe9cd542215572"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-domain-reliability.patch",
+      "sha256": "f992cc3c0a99dd4b138e86bead12eb464129a75f8dfb84c030a78244d5ed2566"
+    },
+    {
+      "path": "core/ungoogled-chromium/block-trk-and-subdomains.patch",
+      "sha256": "b74a52caa99b4b2767f1d1ce5f4e48cd98c64305e7aee4920f585e40a50ac506"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-gaia.patch",
+      "sha256": "d5aa4b45313e5aac600e82de807758943ef1ba38f2405dd482d0450dc560da8b"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-fonts-googleapis-references.patch",
+      "sha256": "3d9ddb1eb2917c7f54e4734f4d92b21d54b653e935eab7454006a9edfd377f45"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-webstore-urls.patch",
+      "sha256": "e12ced2462df46c1c2e106f61cf8f1bd46f16e5f130b50491ff3a25c68568507"
+    },
+    {
+      "path": "core/ungoogled-chromium/fix-learn-doubleclick-hsts.patch",
+      "sha256": "b375d4923e22893b5bda4df533aff4ceca5b8f2de354197dabf6f01b1551daa3"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-webrtc-log-uploader.patch",
+      "sha256": "dda5fc42d36af6104452159ca9b04d3d5fca3b012ad3e1f59562c9bfbfc7f915"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-ai.patch",
+      "sha256": "641dcbe9c7681a1590b2b9a650daff51bbf1a147805710f49d89175e99afb228"
+    },
+    {
+      "path": "core/ungoogled-chromium/fix-building-with-prunned-binaries.patch",
+      "sha256": "a2504e720e7b955392bff1e23fc34fa95d3301b2dac143cd4b70d436dcc4ef31"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-network-time-tracker.patch",
+      "sha256": "fd9446e80c327d9d924f8bc42e751b36b6cab9c0561248944c881719eadea592"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-mei-preload.patch",
+      "sha256": "799bf0c34a761a02889a05dc248b1b0ad375326c546f03b551aa05612764d43a"
+    },
+    {
+      "path": "core/ungoogled-chromium/fix-building-without-safebrowsing.patch",
+      "sha256": "31e1073015e4ba1dbaea05579ec0f214d50b391c79628e7b31419366eb535241"
+    },
+    {
+      "path": "core/ungoogled-chromium/remove-unused-preferences-fields.patch",
+      "sha256": "804672b1bcdfd9187c9c1ebdfa0f6d22d93bf8e0adbc90a7ce6223339f3dc5da"
+    },
+    {
+      "path": "core/ungoogled-chromium/block-requests.patch",
+      "sha256": "329b1b3e75c4d4311ced54aa03d030c7a9c2723702798fdb185f11823705e2c5"
+    },
+    {
+      "path": "core/ungoogled-chromium/disable-privacy-sandbox.patch",
+      "sha256": "b0ca9429fb510d784a2bf674ab7a167cc3a3990d73a503d1bd3da41f976bf92b"
+    },
+    {
+      "path": "core/ungoogled-chromium/doh-changes.patch",
+      "sha256": "707b6f33f8b1363d8166cafbabfaf3b5ba6f4c0004f6000f52c0281e80eacaf2"
+    },
+    {
+      "path": "core/ungoogled-chromium/extensions-manifestv2.patch",
+      "sha256": "be06a14f5589da792a613fc094cc4fe39cb0d46034561eafc4943a8464789b41"
+    },
+    {
+      "path": "core/ungoogled-chromium/remove-f1-shortcut.patch",
+      "sha256": "f022b989907ac6f7b6cabae14abe0c1cbbde03d926651f0c910bb9bef906140e"
+    },
+    {
+      "path": "core/ungoogled-chromium/move-js-optimizer-unfamiliar-sites.patch",
+      "sha256": "676b40b1908a895236055ef0fb7c257aba8dd822b2ebbda8d659d6fd5e194f00"
+    },
+    {
+      "path": "core/ungoogled-chromium/build-with-wasm-rollup.patch",
+      "sha256": "07bbcee4be9891f27366a9e20ca03978203f60612c943d7dfd64ef56a66ef64b"
+    },
+    {
+      "path": "core/ungoogled-chromium/remove-navigation-source-param.patch",
+      "sha256": "9debfac8343f0baf7aa9752488a2b025bc8a57e87f2661c5dd0efe526ed2b71c"
+    },
+    {
+      "path": "core/bromite/disable-fetching-field-trials.patch",
+      "sha256": "7c8dfc38f52be4bd066a4ee00835710fa37d1bb6fb3e261368ee35be47e02d1f"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-ungoogled-flag-headers.patch",
+      "sha256": "e085f6f88f01c3b0cbfa19391b96314626d1452379e63d225291bc7e25c17307"
+    },
+    {
+      "path": "extra/inox-patchset/0006-modify-default-prefs.patch",
+      "sha256": "c2c032097e4dcfd9369bb016432ac00b5576f813a4e0a5e3edbff8707cfaae54"
+    },
+    {
+      "path": "extra/inox-patchset/0008-restore-classic-ntp.patch",
+      "sha256": "da8985993e14567d308cc43aaf3905f9aa343db68fae090fed12601635e984b2"
+    },
+    {
+      "path": "extra/inox-patchset/0013-disable-missing-key-warning.patch",
+      "sha256": "edd43900b50b01327d1cc4253198a9759477ba1796dacca40e9666f3d2666a68"
+    },
+    {
+      "path": "extra/inox-patchset/0016-chromium-sandbox-pie.patch",
+      "sha256": "76fe0544e492fb539279fea96f20d994acdb927ca9ead00aaee68476bd69eac2"
+    },
+    {
+      "path": "extra/inox-patchset/0019-disable-battery-status-service.patch",
+      "sha256": "aa88071a85afede12dbb0c1e8abe52a13b41ecacf01f1f7f0bf3989da6181eac"
+    },
+    {
+      "path": "extra/debian/disable/google-api-warning.patch",
+      "sha256": "913ccfa15e1268223f6b7029b3b7d035373699588bf4988e57eeb90e3d934fd8"
+    },
+    {
+      "path": "extra/iridium-browser/mime_util-force-text-x-suse-ymp-to-be-downloaded.patch",
+      "sha256": "8a883b1ce4461b61c2e969d872725bb771c439638502192932303321ac028c28"
+    },
+    {
+      "path": "extra/iridium-browser/prefs-always-prompt-for-download-directory-by-defaul.patch",
+      "sha256": "49bc96723534f32590568e382cbf298c90ba4fcfaa13b4a07cbb9242e0e733c6"
+    },
+    {
+      "path": "extra/iridium-browser/updater-disable-auto-update.patch",
+      "sha256": "4e3398f8639d187527da4f434ee28f2371ba1021ce319e7401bdbe6a971a47c7"
+    },
+    {
+      "path": "extra/iridium-browser/Remove-EV-certificates.patch",
+      "sha256": "c9a4d2acdfe08aac0bf8b924486fb3046ec37104d515a979e3461ae7c16379fa"
+    },
+    {
+      "path": "extra/iridium-browser/browser-disable-profile-auto-import-on-first-run.patch",
+      "sha256": "491c53333cbf932abeb42e9bf8df2d9cb4a05e6d672dffede17a824f1958e44b"
+    },
+    {
+      "path": "extra/bromite/fingerprinting-flags-client-rects-and-measuretext.patch",
+      "sha256": "3e2a30369c6def1df48aa69ba378eed4bd4658aa875f236db7f86694a1ac3af3"
+    },
+    {
+      "path": "extra/bromite/flag-max-connections-per-host.patch",
+      "sha256": "d5f1ba2f70b368b67ec4bf466188ad5055122e9bfaf00d70120dd8ee506e5af2"
+    },
+    {
+      "path": "extra/bromite/flag-fingerprinting-canvas-image-data-noise.patch",
+      "sha256": "e9da0a05cb4270b7ad29052b7a5c230354d1b203e4f5b070761861da83bf12ed"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-components-ungoogled.patch",
+      "sha256": "e9527032fe6efc0981e98c52c11c016854fbab07268f0ea8eb27d72fcb844d68"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-formatting-in-omnibox.patch",
+      "sha256": "fdde62f588127f96c17b05d8285d0eab182767d2ea82d52dbbaa441a49c1d206"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-ipv6-probing-option.patch",
+      "sha256": "c721bd837c6e4f1361a6ea079de98d648372e28db29b7d8c500e302bbc0e96a9"
+    },
+    {
+      "path": "extra/ungoogled-chromium/remove-disable-setuid-sandbox-as-bad-flag.patch",
+      "sha256": "af23576fff5b7a76f322f539eefad0f2107326c1f508860b48c99f132347e97c"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-intranet-redirect-detector.patch",
+      "sha256": "dfcbb71f8011dd6b45b9f2606da12c6c48aea59104ba4eee01d8e1367eb19390"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-download-quarantine.patch",
+      "sha256": "85848f2ec55a55ea38566f16a6d22662d2c3eac35ec62d0c2dcbbfb4d0c0f5e5"
+    },
+    {
+      "path": "extra/ungoogled-chromium/fix-building-without-mdns-and-service-discovery.patch",
+      "sha256": "a25b37e4781153602952b9704ab76ba407058fadb1e90617b4c8dc64191b5829"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-configure-extension-downloading.patch",
+      "sha256": "55675f4cd5a05156eaf692784db8c13fbb436b18ff4346a9477295287eec2bdb"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-search-engine-collection.patch",
+      "sha256": "1433b0bfa535bab5e343e7ad50ba157a6f6b00632824a206fce9bdbd84148e88"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-disable-beforeunload.patch",
+      "sha256": "8b6dfdecbf691559f1f1780429e9bca518fb343a8b25ad115bae2e8b693e4165"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-force-punycode-hostnames.patch",
+      "sha256": "52480662769d166f2df93e37088e8ffcf94f1386d1c9aff238fc7ebb6a8b66fd"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-show-avatar-button.patch",
+      "sha256": "4b6f3ad69216c1d1dea5bec7e05c6e468add47439f733ff7e3d5a0f5b31c176e"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-suggestions-url-field.patch",
+      "sha256": "8b33bb98defde479161e92d5555ec2d87b05b6d2d77fa5204f19459ce6bda5fc"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-hide-crashed-bubble.patch",
+      "sha256": "3d7ae9adbaf2b48a8d6fdf38b2675133753189a82c46fcc744bf895a3b4241b0"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-scroll-tabs.patch",
+      "sha256": "302268e3c71e521c8e2a1a231fb94e13ca57482c852c4e27a3e502efcd44c324"
+    },
+    {
+      "path": "extra/ungoogled-chromium/enable-paste-and-go-new-tab-button.patch",
+      "sha256": "1ec21eb220c0a21ad21bb9868014333a55f0d2cd849085fdf643d36375aba88d"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-bookmark-bar-ntp.patch",
+      "sha256": "cf180480892c072997cb2a35ac5a147ad1e18105ddf72c6644cc2791e100ea08"
+    },
+    {
+      "path": "extra/ungoogled-chromium/enable-menu-on-reload-button.patch",
+      "sha256": "c46f80083ee6b86a8cf270441f78e650da0db6bcf398e07093947b30f8a93f60"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-omnibox-autocomplete-filtering.patch",
+      "sha256": "44d2abc88af11758d6f15da32ce2973709123febbf675484be0d943c84a44231"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-dial-repeating-discovery.patch",
+      "sha256": "74ac795c6b5f734786b5dd9ae6e19360dfbed25083e643d521118ed8d19b1ff3"
+    },
+    {
+      "path": "extra/ungoogled-chromium/remove-uneeded-ui.patch",
+      "sha256": "0aa419732f1dee28e1d43818bcafd70c4e8c53c7ccf45bef4aaac8173e3801ce"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-close-window-with-last-tab.patch",
+      "sha256": "d99c16a56e0c4a6c329586c36de76026da2398ccf17a07d0c1c18fce5066101e"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-convert-popups-to-tabs.patch",
+      "sha256": "a32b51a76eb626a9b212305dbc3461d5d915c5d6a19dde5b0c9345b22b1f1828"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-disable-local-history-expiration.patch",
+      "sha256": "599e470f756589b5dd80bc18f94f46e944ac7b19ba9e46dfee27c1ee49277b1b"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-extra-channel-info.patch",
+      "sha256": "09f61f47469553c768f8eff48171529448af1f356a47fb42b3d9653c86a3c634"
+    },
+    {
+      "path": "extra/ungoogled-chromium/prepopulated-search-engines.patch",
+      "sha256": "ac7c642278952ef886293531b8dd116e160c46610d9d49a48404cfc83bcca99a"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-clear-data-on-exit.patch",
+      "sha256": "b406e5e19130793cb890ef9474f714d8d66ca8f1262932424dfc68cbb0b3248d"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-tabsearch-button.patch",
+      "sha256": "2b035c417a7fde51da80beec2f694bd7a501362d08bb15da2063edeb5141b872"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-grab-handle.patch",
+      "sha256": "9786e20e1c976d0519be8d53149161fd740ea814f7bb3355afeee1605bad62c7"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-close-confirmation.patch",
+      "sha256": "990def3b651f2867529ed2dfa3fbb702a92b31471740bfdd3e327310835c5180"
+    },
+    {
+      "path": "extra/ungoogled-chromium/keep-expired-flags.patch",
+      "sha256": "7dea6167da4867b5cd4f6f5994f1fd29c36f1519264854603cfe9b4538fa5708"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-custom-ntp.patch",
+      "sha256": "855ab15ea21de6d66f44882065f3cdd57d84aaf0e18ee7784d25667e3765a44d"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-tab-hover-cards.patch",
+      "sha256": "876dc28992f55bbbbbef5786d34b3ed60ead5222bb246a95e7d6a6ae49651438"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-hide-tab-close-buttons.patch",
+      "sha256": "e62b0186891be3b7c5ca6fc2c143c3aa1967a13f3a2c72e4b585cf52f3d7dd0f"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-disable-tls-grease.patch",
+      "sha256": "901985a22cc04b0366b9f07e5f7edbc34c82294b993810bce2d42dd106f960c2"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-change-http-accept-header.patch",
+      "sha256": "83a4de4834c8ae1b3952aaaa2480100732f5e9adf4acd85b7a879066aa974375"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-disabling-link-drag.patch",
+      "sha256": "665864923f95bd391c9a580a1f3fe8485fd706423d3e1ea384f821e409add316"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-hide-extensions-menu.patch",
+      "sha256": "091daa268c62a2895aeb320d527777b2efb946b2f1637b0654c58f36eee687c5"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-hide-fullscreen-exit-ui.patch",
+      "sha256": "0b6f734af5485cce0a8f8a910a18c5624e61fc1528e49d2c319f4ee13174008b"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-incognito-themes.patch",
+      "sha256": "7f38eea7c26ec218e619ef8d6ef68e23acc1ca628a58d5623333b79de5094493"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flags-for-referrer-customization.patch",
+      "sha256": "5226ec52877453786282f6b878f549c37de3eb875c12d9f5b83b040265509bb2"
+    },
+    {
+      "path": "extra/ungoogled-chromium/default-webrtc-ip-handling-policy.patch",
+      "sha256": "f47a3713d8111231b328f41921b0f9728cdca710be4d4b31e62b039a3484bea8"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flags-for-existing-switches.patch",
+      "sha256": "ecd53cf11245cebc7320eb23af3e6dec77e2cb93d750bd01cd873bf2e4ffda46"
+    },
+    {
+      "path": "extra/ungoogled-chromium/first-run-page.patch",
+      "sha256": "79f4864a2b4deb60db5decc58b0e9b5bf70593b9dfe69339f75e27c5653894a0"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-reduce-system-info.patch",
+      "sha256": "2504984937da0182a3970cf8e7079a2c532e8afd2ffdc6c5ed1b5cffef20f6d4"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-remove-client-hints.patch",
+      "sha256": "ce017e9037bc509ab4dfa6e7761ec82a7520ec1712754b8a0df1b0166c356689"
+    },
+    {
+      "path": "extra/ungoogled-chromium/enable-extra-locales.patch",
+      "sha256": "d1df1ae8e231a64263f3580960e6f6e3291dc4a175fb2c51e01198449eb82994"
+    },
+    {
+      "path": "extra/ungoogled-chromium/remove-pac-size-limit.patch",
+      "sha256": "96b7f9e344222caaace753365de0d5f6faf5dd8f2a3ebca3b36389d34a378fd6"
+    },
+    {
+      "path": "extra/ungoogled-chromium/enable-certificate-transparency-and-add-flag.patch",
+      "sha256": "524edff5b0e48b3ff55e66e7a60a0470eca1f8f19ae1e359f8ca02e5e77755cb"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-spoof-webgl-renderer-info.patch",
+      "sha256": "26ef7aa564e6ddbfc12ed0c98c5c58d932ed4f5badeed8f5485230f3fdb50b5c"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-to-increase-incognito-storage-quota.patch",
+      "sha256": "c8299065cadb17b2e3f1676df8d98544ee1f07b4fc54fb3de5cfe4eb4a88914a"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-credits.patch",
+      "sha256": "63be47278860dfb31f5c8ee45b1f2481be73a19ad71bd4060d9a1213dd46e940"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-ai-search-shortcuts.patch",
+      "sha256": "bac5ac7ab98e675fdf29bf0d6d614cf5c3641ae036bc727afa0af65ae196756c"
+    },
+    {
+      "path": "extra/ungoogled-chromium/disable-fedcm-by-default.patch",
+      "sha256": "6f1f0b28daebceeee2e9644266a13815e522a362523c09f6302660c7c9c60e4c"
+    },
+    {
+      "path": "extra/ungoogled-chromium/bundle-hyphenation-patterns.patch",
+      "sha256": "63a3c7ba50a8fda90cfc3535cd65778bc3bea2320ff57495a645587906a6bfcc"
+    },
+    {
+      "path": "extra/ungoogled-chromium/add-flag-for-disabling-jit.patch",
+      "sha256": "ea5b53d6f8d9dee99c8fec96a7d6da99c094fdb4949aefd4628f6d0febea724d"
+    },
+    {
+      "path": "extra/fingerprint/000-add-fingerprint-switches.patch",
+      "sha256": "fd94be9dc655c5395d05aec53b568034df05d2c3e18a19bf83f02efd98163ea5"
+    },
+    {
+      "path": "extra/fingerprint/001-disable-runtime.enable.patch",
+      "sha256": "d192e96741bc4cf8662a4650856a28989458aefa8c5be22a64a0ec285814b156"
+    },
+    {
+      "path": "extra/fingerprint/002-user-agent-fingerprint.patch",
+      "sha256": "70b327952576afc604c7efcc1eeb5bf98a940f97ebb3ad754482cdbc3e292be1"
+    },
+    {
+      "path": "extra/fingerprint/003-audio-fingerprint.patch",
+      "sha256": "0fc91b4d379b0d6466d2d12e04cc3f8da0e9dedc758a7e7fad3a27a885c94351"
+    },
+    {
+      "path": "extra/fingerprint/005-hardware-concurrency-fingerprint.patch",
+      "sha256": "500baf179b834aad9d93faa59fbfbbe470795c2ee92d3405f19f08c6ecb32c9e"
+    },
+    {
+      "path": "extra/fingerprint/006-font-fingerprint.patch",
+      "sha256": "accb1692e0c2183bf92bc564f1cfc2e0e23d33ad905ffd90f55fec8c202e01b9"
+    },
+    {
+      "path": "extra/fingerprint/007-shadow-root.patch",
+      "sha256": "5f851b87f82ca9711301f0b704514811f993516e3ceeacb6bcb1a286f22e2ab9"
+    },
+    {
+      "path": "extra/fingerprint/009-webdriver.patch",
+      "sha256": "8316c4c24071dbcbda4a7248079bd878730e30ebd4fffdba53ef04ec0038629e"
+    },
+    {
+      "path": "extra/fingerprint/010-headless.patch",
+      "sha256": "daae0274f75a1402bf5f2d32d9f4827e1b8262f29a4eb3edb3c9f169351948ae"
+    },
+    {
+      "path": "extra/fingerprint/011-gpu-info.patch",
+      "sha256": "d92bbd8da86381a499ee87bb49213ce781bfefd56c5f2ebb88642c7f99dcbf03"
+    },
+    {
+      "path": "extra/fingerprint/012-canvas-get-image-data.patch",
+      "sha256": "193cc282205957a80c1b7c1ec747e7f2f93ac476eaaa71cbe319c24bd432aae9"
+    },
+    {
+      "path": "extra/fingerprint/013-canvas-toDataURL.patch",
+      "sha256": "4a20a3aef3a1dd62c8463ade6b862135bbb8e9b205e82aeb269c6599eff829bd"
+    },
+    {
+      "path": "extra/fingerprint/014-client-rects.patch",
+      "sha256": "58b844d668973177bb5470d144e4a9edea1afa4b1819a58b4b1dadd98a6785b1"
+    },
+    {
+      "path": "extra/fingerprint/015-canvas-measure-text.patch",
+      "sha256": "dcc85bf4975df2613bba5a2567e07ccb4d84b353af3c172f756fa0e6482b9b43"
+    },
+    {
+      "path": "extra/fingerprint/016-webgl-readPixels.patch",
+      "sha256": "fb4498fa74fd77cf26628c165cbe256245ac74ad822dc623cc6b3e3a742fda50"
+    },
+    {
+      "path": "extra/fingerprint/018-timezone.patch",
+      "sha256": "8e0c5ca24b3026ec9f54558fa818ae315d17f49e7f6c726af655016cc42c37ba"
+    },
+    {
+      "path": "extra/fingerprint/020-webgl-getparameter-timing.patch",
+      "sha256": "cfab7a1c89a799ebaed406a0f85c0ebb8aeefc141124c7c8de5fc6a3ef619b3a"
+    },
+    {
+      "path": "extra/fingerprint/021-device-memory-cap.patch",
+      "sha256": "00e618379280aafe0a0b3f416198457acc079e8fd94160b6e84ddda67231addf"
+    },
+    {
+      "path": "extra/panda/001-tls-config-v1.patch",
+      "sha256": "df81d7a8c3335c189ea7590ff43bfc8532ce6d61454219ec2d657c60007eb159"
+    },
+    {
+      "path": "extra/panda/002-macos-test-build-conditions.patch",
+      "sha256": "25bf30cf54e8560ae702347384b3bea3f3b08d20f13a65bc1abc237a87061706"
+    },
+    {
+      "path": "extra/panda/003-screen-ai-sandbox-buildflag.patch",
+      "sha256": "99b254837a04a8bddde1cf922eb0582ccea2659ae1891c9b29505e2728833f5c"
+    },
+    {
+      "path": "extra/panda/004-user-agent-client-hints.patch",
+      "sha256": "8119fa8b3b294df2a2955ac5c85de390d9767ebb6d2dabe9fb20efb0517f4084"
+    },
+    {
+      "path": "extra/panda/005-coherent-surface-fingerprints.patch",
+      "sha256": "690887b7fa23f0e6bd8da5a15c3ddb43c3155c28c166aa01f7f4a8a74d85fa52"
+    },
+    {
+      "path": "extra/panda/006-native-space-prototype.patch",
+      "sha256": "0f483a4d2c1a47222c385397540a696adbdbcdfc364f0ab0ffb58411b7a936f7"
+    },
+    {
+      "path": "extra/panda/007-profile-tls-isolation.patch",
+      "sha256": "10e9b8bfd70c5334d40c729c2eef2a7133a700b012f4db2d2ba034bdf51e129c"
+    },
+    {
+      "path": "extra/panda/008-native-profile-endpoints.patch",
+      "sha256": "7bd6789c8fded50552723bc62762892c8d411a0b4e1313c54a494893a3a06651"
+    },
+    {
+      "path": "extra/panda/009-native-overview-interaction.patch",
+      "sha256": "a441f2628bc944da5bf0d6ab9b3d3b42ace05b115372af14c23af2fe8811e995"
+    },
+    {
+      "path": "extra/panda/010-native-tab-layout.patch",
+      "sha256": "3dd999ea3e7c58bd0775b2dff28dfe1ed4383dfb1d91ee076f476a2540248c21"
+    },
+    {
+      "path": "extra/panda/011-idempotent-space-entry-agent-hud.patch",
+      "sha256": "1aa82260045d2570002438ed2fc0c17bd35f5426dc6ca2b20d2045f3116a6a7c"
+    },
+    {
+      "path": "extra/panda/012-space-entry-pointer-diagnostics.patch",
+      "sha256": "a08aa09346cabf63df53f5adab74ed1de0ded60b8d81b5793921edfb702e37c1"
+    }
+  ],
+  "nativePatchFiles": {
+    "006-native-space-prototype.patch": [
+      "chrome/browser/chrome_browser_main.cc",
+      "chrome/browser/net/profile_network_context_service.cc",
+      "chrome/browser/panda_native_control.h",
+      "chrome/browser/profiles/profile_impl.cc",
+      "chrome/browser/ui/bookmarks/bookmark_bar_controller.cc",
+      "chrome/browser/ui/browser_command_controller.cc",
+      "chrome/browser/ui/browser_commands.cc",
+      "chrome/browser/ui/views/frame/browser_native_widget_mac.h",
+      "chrome/browser/ui/views/frame/browser_native_widget_mac.mm",
+      "chrome/browser/ui/views/frame/browser_view.cc",
+      "chrome/browser/ui/views/frame/panda_space_controls.h",
+      "chrome/browser/ui/views/frame/panda_space_overview.h",
+      "chrome/browser/ui/views/frame/panda_space_ui.h",
+      "chrome/browser/ui/views/tabs/tab_style_views.cc",
+      "chrome/browser/ui/views/toolbar/toolbar_view.cc",
+      "content/browser/client_hints/client_hints.cc",
+      "content/browser/renderer_host/navigation_request.cc",
+      "content/browser/renderer_host/render_process_host_impl.cc",
+      "content/public/browser/panda_space_config.h"
+    ],
+    "007-profile-tls-isolation.patch": [
+      "chrome/browser/net/profile_network_context_service.cc",
+      "net/socket/ssl_client_socket_impl.cc",
+      "net/ssl/panda_tls_config.h",
+      "net/ssl/ssl_config_service.h",
+      "services/network/public/mojom/ssl_config.mojom",
+      "services/network/ssl_config_service_mojo.cc",
+      "services/network/ssl_config_service_mojo_unittest.cc",
+      "services/network/ssl_config_type_converter.cc",
+      "third_party/boringssl/src/include/openssl/ssl.h",
+      "third_party/boringssl/src/ssl/extensions.cc",
+      "third_party/boringssl/src/ssl/handshake_client.cc",
+      "third_party/boringssl/src/ssl/internal.h",
+      "third_party/boringssl/src/ssl/ssl_lib.cc",
+      "third_party/boringssl/src/ssl/ssl_test.cc"
+    ],
+    "008-native-profile-endpoints.patch": [
+      "chrome/browser/devtools/chrome_devtools_manager_delegate.cc",
+      "chrome/browser/devtools/chrome_devtools_manager_delegate.h",
+      "chrome/browser/devtools/chrome_devtools_session.cc",
+      "chrome/browser/extensions/extension_service.cc",
+      "chrome/browser/extensions/extension_service.h",
+      "chrome/browser/profiles/profile_impl.cc",
+      "chrome/browser/profiles/profile_manager.cc",
+      "chrome/browser/profiles/profile_manager.h",
+      "chrome/browser/ui/views/frame/panda_space_devtools.h",
+      "chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h",
+      "content/browser/devtools/browser_devtools_agent_host.cc",
+      "content/browser/devtools/devtools_agent_host_impl.cc",
+      "content/browser/devtools/devtools_http_handler.cc",
+      "content/browser/devtools/devtools_http_handler.h",
+      "content/browser/devtools/protocol/browser_handler.cc",
+      "content/browser/devtools/protocol/browser_handler.h",
+      "content/browser/devtools/protocol/storage_handler.cc",
+      "content/browser/devtools/protocol/target_handler.cc",
+      "content/browser/devtools/protocol/target_handler.h",
+      "content/browser/devtools/render_frame_devtools_agent_host.cc",
+      "content/public/browser/devtools_agent_host.h",
+      "content/public/browser/devtools_agent_host_client.h",
+      "content/public/browser/devtools_manager_delegate.cc",
+      "content/public/browser/devtools_manager_delegate.h"
+    ],
+    "009-native-overview-interaction.patch": [
+      "chrome/browser/ui/views/frame/browser_view.cc",
+      "chrome/browser/ui/views/frame/panda_space_controls.h",
+      "chrome/browser/ui/views/frame/panda_space_overview.h",
+      "chrome/browser/ui/views/frame/panda_space_ui.h"
+    ],
+    "010-native-tab-layout.patch": [
+      "chrome/browser/ui/views/tabs/tab_style_views.cc"
+    ],
+    "011-idempotent-space-entry-agent-hud.patch": [
+      "chrome/browser/ui/views/frame/panda_space_controls.h",
+      "chrome/browser/ui/views/frame/panda_space_overview.h",
+      "chrome/browser/ui/views/frame/panda_space_ui.h"
+    ],
+    "012-space-entry-pointer-diagnostics.patch": [
+      "chrome/browser/ui/views/frame/panda_space_controls.h",
+      "ui/views/cocoa/native_widget_mac_ns_window_host.mm"
+    ]
+  },
+  "canonicalHeaders": {
+    "panda/space/panda_space_ui.h": "b00e12ce13f0d4dfc1af8b8c00eedf81f5288aa58e128bf5a0c74a5a7fe0fbd2",
+    "panda/space/panda_space_profile_lifecycle.h": "151973d311e75204df244bd8233d9dda94d17a14cae772a4f687ebe1957bf502",
+    "panda/space/panda_space_devtools.h": "a102eb595ec46e3d0c7c6b4f93f55c0a3db31aa3a6621ea005e2e62822ca26db",
+    "panda/space/panda_space_controls.h": "cf1c3cb60fea254607fe667aa45b57b6a596474c7d621af5e586ca48ae97980e",
+    "panda/space/panda_space_config.h": "87599c9485f5b90089763310c59704805b5da42955cdbfe752f152a3bd2e5c77",
+    "panda/space/panda_native_control.h": "a065b50f2c2acb8a6f60a872de8bbbd251ce97f1ea919a11f2dc89586d73ee9d",
+    "panda/space/panda_space_overview.h": "4d0a915fbc6f9d058865c996d227e4f371d2ca963b648499ce8cf29346b4c8fb"
+  },
+  "buildRun": false,
+  "browserRuntimeRun": false,
+  "serverHandshakeRun": false,
+  "previousFullSeriesVerification": {
+    "patchCount": 137,
+    "verifiedTime": "2026-10-26T14:42:42.219810+00:00",
+    "sourceFilesCompared": 55
+  },
+  "incrementalVerification": {
+    "patch": "012-space-entry-pointer-diagnostics.patch",
+    "fileCount": 2,
+    "applyCheck": true,
+    "appliedOutputMatchesSource": true,
+    "reverseCheck": true,
+    "fixClaim": false,
+    "runtimeAcceptance": "Pending; Mac was locked, no current platform-pointer/UI acceptance."
+  }
+}

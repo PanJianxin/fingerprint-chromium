@@ -1,0 +1,14 @@
+# Native macOS tools, Windows x64 output. Keep the upstream GN names.
+target_os = "win"
+target_cpu = "x64"
+is_debug = false
+dcheck_always_on = false
+is_component_build = false
+is_official_build = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+use_thin_lto = false
+use_remoteexec = false
+use_siso = false
+enable_updater = false

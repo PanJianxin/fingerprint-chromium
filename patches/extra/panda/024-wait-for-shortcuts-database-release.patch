@@ -1,0 +1,112 @@
+diff --git a/components/omnibox/browser/shortcuts_backend.h b/components/omnibox/browser/shortcuts_backend.h
+--- a/components/omnibox/browser/shortcuts_backend.h
++++ b/components/omnibox/browser/shortcuts_backend.h
+@@ -12,6 +12,7 @@
+ 
+ #include "base/containers/span.h"
+ #include "base/files/file_path.h"
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/weak_ptr.h"
+@@ -92,6 +93,11 @@
+   // multiple times - only the first call will be processed.
+   bool Init();
+ 
++  // Register on the UI thread after a managed Profile has unloaded. The
++  // completion runs on that thread after the last queued DB operation and
++  // the backend's release of its database, even if InitInternal is pending.
++  void NotifyAfterDatabaseRelease(base::OnceClosure completion);
++
+   // All of the public functions *must* be called on UI thread only!
+ 
+   bool initialized() const { return current_state_ == INITIALIZED; }
+@@ -224,6 +230,7 @@
+   // For some unit-test only.
+   bool no_db_access_;
+ 
++  base::OnceClosure database_released_;
+   base::WeakPtrFactory<ShortcutsBackend> weak_factory_{this};
+ };
+ 
+diff --git a/components/omnibox/browser/shortcuts_backend.cc b/components/omnibox/browser/shortcuts_backend.cc
+--- a/components/omnibox/browser/shortcuts_backend.cc
++++ b/components/omnibox/browser/shortcuts_backend.cc
+@@ -20,6 +20,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/bind_post_task.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/uuid.h"
+@@ -411,8 +412,19 @@
+       now, 1));
+ }
+ 
++void ShortcutsBackend::NotifyAfterDatabaseRelease(base::OnceClosure completion) {
++  DCHECK(main_runner_->RunsTasksInCurrentSequence());
++  DCHECK(!database_released_);
++  database_released_ = base::BindPostTask(main_runner_, std::move(completion));
++}
++
+ ShortcutsBackend::~ShortcutsBackend() {
+   db_runner_->ReleaseSoon(FROM_HERE, std::move(db_));
++  // The runner is sequenced. Never reply to a close while a prior
++  // generation can still open or hold the same SQLite file.
++  if (database_released_) {
++    db_runner_->PostTask(FROM_HERE, std::move(database_released_));
++  }
+ }
+ 
+ // static
+diff --git a/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+--- a/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
++++ b/chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h
+@@ -2,9 +2,11 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
+ #define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_PROFILE_LIFECYCLE_H_
+ #include "base/functional/bind.h"
++#include "chrome/browser/autocomplete/shortcuts_backend_factory.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "components/omnibox/browser/shortcuts_backend.h"
+ #include "content/public/browser/panda_space_config.h"
+ 
+ inline void PandaCloseManagedProfile(const base::FilePath& path,
+@@ -14,10 +16,17 @@
+     std::move(callback).Run(false);
+     return;
+   }
++  // Capture the existing keyed service before Profile destruction. Do not
++  // create a database for a cancelled open that never had an omnibox.
++  scoped_refptr<ShortcutsBackend> shortcuts;
++  if (auto* profile = manager->GetProfileByPath(path)) {
++    shortcuts = ShortcutsBackendFactory::GetForProfileIfExists(profile);
++  }
+   manager->UnloadPandaProfile(
+       path,
+       base::BindOnce(
+           [](ProfileManager* profile_manager, const base::FilePath& profile_path,
++             scoped_refptr<ShortcutsBackend> backend,
+              base::OnceCallback<void(bool)> completion, bool closed) {
+             if (closed) {
+               // Remove the host registration after Profile destruction.
+@@ -26,9 +35,15 @@
+               if (storage.GetProfileAttributesWithPath(profile_path))
+                 storage.RemoveProfile(profile_path);
+               content::panda::SpaceConfigs().erase(profile_path);
++              if (backend) {
++                backend->NotifyAfterDatabaseRelease(
++                    base::BindOnce(std::move(completion), true));
++                return;
++              }
+             }
+             std::move(completion).Run(closed);
+           },
+-          base::Unretained(manager), path, std::move(callback)));
++          base::Unretained(manager), path, std::move(shortcuts),
++          std::move(callback)));
+ }
+ #endif

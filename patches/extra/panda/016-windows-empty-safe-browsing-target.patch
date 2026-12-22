@@ -1,0 +1,17 @@
+--- a/chrome/browser/safe_browsing/BUILD.gn
++++ b/chrome/browser/safe_browsing/BUILD.gn
+@@ -6,7 +6,13 @@
+ import("//components/safe_browsing/buildflags.gni")
+ import("//extensions/buildflags/buildflags.gni")
+ 
+-static_library("safe_browsing") {
++# With Safe Browsing disabled by the upstream privacy patches, this target
++# contains no object files. Do not ask the Windows librarian to archive it.
++_safe_browsing_target_type = "static_library"
++if (is_win && safe_browsing_mode == 0) {
++  _safe_browsing_target_type = "source_set"
++}
++target(_safe_browsing_target_type, "safe_browsing") {
+   if (false) {
+   sources = [
+     "chrome_controller_client.cc",

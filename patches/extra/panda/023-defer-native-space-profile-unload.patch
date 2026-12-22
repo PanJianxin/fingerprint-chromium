@@ -1,0 +1,113 @@
+diff --git a/chrome/browser/panda_native_control.h b/chrome/browser/panda_native_control.h
+--- a/chrome/browser/panda_native_control.h
++++ b/chrome/browser/panda_native_control.h
+@@ -28,6 +28,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+@@ -211,9 +212,7 @@
+   void OnBrowserClosed(BrowserWindowInterface* browser) override {
+     const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
+     if (!config.enabled || stopping_) return;
+-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+-        base::BindOnce(&Controller::RetireIfClosed,weak_.GetWeakPtr(),
+-                       config.instance_id,0));
++    ScheduleRetirement(config.instance_id);
+   }
+  private:
+   BrowserWindowInterface* FindBrowser(const std::string& id) {
+@@ -329,7 +328,7 @@
+       if (opening_.contains(*instance_id)) { cancelled_.insert(*instance_id); return; }
+       const auto windows=FindBrowsers(*instance_id);
+       for (auto* browser:windows) chrome::CloseWindow(browser);
+-      RetireIfClosed(*instance_id,0);
++      ScheduleRetirement(*instance_id);
+       return;
+     }
+     auto* browser=FindBrowser(*instance_id);
+@@ -400,11 +399,11 @@
+       Error(std::move(request_id),"profileLoadFailed"); return;
+     }
+     if (cancelled_.erase(id)) {
+-      Error(std::move(request_id),"openCancelled"); RetireIfClosed(id,0); return;
++      Error(std::move(request_id),"openCancelled"); ScheduleRetirement(id); return;
+     }
+     const auto& config=content::panda::GetSpaceConfig(profile->GetPath());
+     if (!config.enabled || config.instance_id != id || config.debug_port <= 0) {
+-      Error(std::move(request_id),"profileConfigurationMismatch"); RetireIfClosed(id,0); return;
++      Error(std::move(request_id),"profileConfigurationMismatch"); ScheduleRetirement(id); return;
+     }
+     // Retain the home host for the display manager's last-instance fallback.
+     // Its first presentation may be inactive; managed instances stay hidden.
+@@ -422,7 +421,7 @@
+     }
+     if (!EnsureHomeBrowser(home)) {
+       Error(std::move(request_id),"hostWindowUnavailable");
+-      RetireIfClosed(id,0); return;
++      ScheduleRetirement(id); return;
+     }
+     OpenInstanceBrowser(std::move(request_id),std::move(id),
+                         std::move(params),profile);
+@@ -432,7 +431,7 @@
+     if (stopping_) return;
+     opening_.erase(id);
+     if (cancelled_.erase(id)) {
+-      Error(std::move(request_id),"openCancelled"); RetireIfClosed(id,0); return;
++      Error(std::move(request_id),"openCancelled"); ScheduleRetirement(id); return;
+     }
+     auto* manager=g_browser_process->profile_manager();
+     auto item=instances_.find(id);
+@@ -440,7 +439,7 @@
+         ? manager->GetProfileByPath(item->second) : nullptr;
+     if (!profile || !EnsureHomeBrowser(home)) {
+       Error(std::move(request_id),"hostWindowUnavailable");
+-      RetireIfClosed(id,0); return;
++      ScheduleRetirement(id); return;
+     }
+     OpenInstanceBrowser(std::move(request_id),std::move(id),
+                         std::move(params),profile);
+@@ -449,7 +448,7 @@
+                            base::DictValue params,Profile* profile) {
+     const auto& config=content::panda::GetSpaceConfig(profile->GetPath());
+     auto* browser=chrome::OpenEmptyWindow(profile,false);
+-    if (!browser) { Error(std::move(request_id),"windowCreationFailed"); RetireIfClosed(id,0); return; }
++    if (!browser) { Error(std::move(request_id),"windowCreationFailed"); ScheduleRetirement(id); return; }
+     instances_[id]=profile->GetPath();
+     if (const auto* urls=params.FindList("startupUrls")) {
+       bool first=true;
+@@ -484,8 +483,19 @@
+     Reply(std::move(request_id),base::DictValue().Set("instanceId",id)
+         .Set("debugPort",debug_port).Set("pid",static_cast<int>(base::GetCurrentProcId())));
+   }
++  void ScheduleRetirement(std::string id, int attempt = 0,
++                          base::TimeDelta delay = base::TimeDelta()) {
++    // CreateProfileAsync's callback runs inside ProfileImpl::DoFinalInit.
++    // Even a nested UI loop must not unload a Profile still on that stack.
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostNonNestableDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&Controller::RetireIfClosed, weak_.GetWeakPtr(),
++                       std::move(id), attempt),
++        delay);
++  }
+   void RetireIfClosed(std::string id,int attempt) {
+-    if (stopping_ || !instances_.contains(id) || retiring_.contains(id)) return;
++    if (stopping_ || opening_.contains(id) || !instances_.contains(id) ||
++        retiring_.contains(id)) return;
+     if (FindBrowser(id)) return;
+     retiring_.insert(id);
+     PandaCloseManagedProfile(instances_.at(id),base::BindOnce(
+@@ -494,9 +504,7 @@
+   void Retired(std::string id,int attempt,bool closed) {
+     retiring_.erase(id);
+     if (!closed && attempt < 100) {
+-      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-          FROM_HERE,base::BindOnce(&Controller::RetireIfClosed,weak_.GetWeakPtr(),
+-              id,attempt+1),base::Milliseconds(100));
++      ScheduleRetirement(id, attempt + 1, base::Milliseconds(100));
+       return;
+     }
+     if (closed) {

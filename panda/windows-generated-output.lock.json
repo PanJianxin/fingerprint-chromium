@@ -1,0 +1,426 @@
+{
+  "chromiumVersion": "148.0.7778.215",
+  "sourceBaseUrl": "https://raw.githubusercontent.com/chromium/chromium/148.0.7778.215/",
+  "files": {
+    "chrome/app/etw_events/MSG00001.bin": {
+      "sha256": "51b3d8c734d307af13984bb2c2abde79c859a5acb6386fd233f3e9338f2a7dc5",
+      "sizeBytes": 180
+    },
+    "chrome/app/etw_events/chrome_events_winTEMP.BIN": {
+      "sha256": "1de7329c900e3e367a04ea99c1169cde528754c408de077628f5be856cfe0926",
+      "sizeBytes": 1402
+    },
+    "third_party/win_build_output/mc/chrome/common/win/MSG00409.bin": {
+      "sha256": "006192a368ae72404cfa95081c944619d4c5f8ad12b938ff9eef667481357ffe",
+      "sizeBytes": 260
+    },
+    "third_party/win_build_output/mc/chrome/credential_provider/eventlog/MSG00409.bin": {
+      "sha256": "eacece26a13cdb4a933d037602e5203c517f96a63a2d2e5ab6c21b29785319da",
+      "sizeBytes": 132
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00401.bin": {
+      "sha256": "515555164cbc615208c7acbccdf78cb6ee5325f0d372d2896a7239ea3082a678",
+      "sizeBytes": 496
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00402.bin": {
+      "sha256": "f2870f3b56867b8c627e24e4c402ef7d8932cd02e07230ac10e28e8b5fe958b6",
+      "sizeBytes": 680
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00403.bin": {
+      "sha256": "08e5f51ff53665bcd4b83d9d981e0f93ccf9b8e3d45b17cc1fc4d578f6def1e2",
+      "sizeBytes": 556
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00404.bin": {
+      "sha256": "04228f576b3f472acb9b355ac889264a3f24f7846d10cb403eae70bbf03d66fc",
+      "sizeBytes": 364
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00405.bin": {
+      "sha256": "39899938f5298c047bb31d3d9a204205799ab21d17365668ecf029ab4bd86f47",
+      "sizeBytes": 564
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00406.bin": {
+      "sha256": "be093259855cb9df260956fbd32feccac179b0ca4edb402a74149a776399a334",
+      "sizeBytes": 496
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00407.bin": {
+      "sha256": "67de46dac6ef0afb484929e7fa3490cccc345ac678829ff0c391c4a09011512c",
+      "sizeBytes": 528
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00408.bin": {
+      "sha256": "7cf8dbd7c73c9a42d83c5e79fdc250e124c02b6902215b13b535a0849b569a8a",
+      "sizeBytes": 736
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00409.bin": {
+      "sha256": "a912fde2a79b906128ae612cf51572de7c78ebfa1bc385d6b08d10bb5ed6c1c0",
+      "sizeBytes": 496
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0040b.bin": {
+      "sha256": "a71c3af615d354e5563ee422e39fd6e2a300f0720e59b46450c095ddb4cd837b",
+      "sizeBytes": 576
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0040c.bin": {
+      "sha256": "23f032468c50cf50a735a2bd81dcd74aaf69f2e05c56b38c5caae7e2ebf83c73",
+      "sizeBytes": 588
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0040d.bin": {
+      "sha256": "b4aa8bab5dfa666312023f96811f8d6629795aa73086c22b28098145ad6f0a02",
+      "sizeBytes": 444
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0040e.bin": {
+      "sha256": "da3e72caa6706f4dc5d6b25d3d568562f636b313b2670e8a41be4bb142cb5b8d",
+      "sizeBytes": 608
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00410.bin": {
+      "sha256": "f0a261eb8591af827d30a8dbfd5a8aa9e68715de691e2cc0990ec3c7e295a086",
+      "sizeBytes": 496
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00411.bin": {
+      "sha256": "cd7aa8acfb21ea9dfcaad27cdd6d6ff4ecefbec587d05705b1ecbb3d4cf3c5d5",
+      "sizeBytes": 452
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00412.bin": {
+      "sha256": "04c998b5c9fd73e8cf4e8e5a093260dc0e85888dac76a042ced2420187bf7037",
+      "sizeBytes": 420
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00413.bin": {
+      "sha256": "5f2371e1b2b9ae68af3481905ab53159041dad0486cb06f93cb50ada8964dcaa",
+      "sizeBytes": 544
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00414.bin": {
+      "sha256": "bdf56af7da804ab869828b95b739a983d7687a584ddcdbafee34a0c311cf56b7",
+      "sizeBytes": 528
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00415.bin": {
+      "sha256": "2046cdf64003d7ef678d5057026aeffdcd0d27568409e32be0847c534165346c",
+      "sizeBytes": 540
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00416.bin": {
+      "sha256": "49494c7818b23e2b5cb67190fde4cfaae44f92a84ef90def1a5d1b63d912bbfa",
+      "sizeBytes": 512
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00418.bin": {
+      "sha256": "0ce497a8fa109b8f3738b700cfb186c38679b38def119311645b7f64033d36fb",
+      "sizeBytes": 544
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00419.bin": {
+      "sha256": "07ef583db2a0647f9b2ba67c4913428b5e7cc5242bb698a813b284d95ed43107",
+      "sizeBytes": 524
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0041a.bin": {
+      "sha256": "bb5fb5aa359cd7fe29610f01da9097261101d712e43c9ef02415cdfabde319a0",
+      "sizeBytes": 532
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0041b.bin": {
+      "sha256": "6f175d3307fc3990e7a6b5768c91eec28e214bbb2e0aaf4d1b6c1f22bc6bfecb",
+      "sizeBytes": 596
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0041d.bin": {
+      "sha256": "e2fd905900d495e799256605193f6c6493f46f79b6ed515508ca8772ce2493aa",
+      "sizeBytes": 520
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0041e.bin": {
+      "sha256": "edfab49f58c3111c7d29be0ab8d86d445d7db5b8d861cc1fe3603204e029ac72",
+      "sizeBytes": 556
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0041f.bin": {
+      "sha256": "3203b241fa12138bc8c752021a7554899566415a4c67598fbd8de8b7c871c2be",
+      "sizeBytes": 588
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00421.bin": {
+      "sha256": "c847c4bb67eab3e33b2339fe760d9247e3d0089e0afe5cac0833f191172faa98",
+      "sizeBytes": 500
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00422.bin": {
+      "sha256": "9194fa03afea73c8b0a7f47750c6555cacbfb6154e5df8b67099aa1ea822b268",
+      "sizeBytes": 512
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00424.bin": {
+      "sha256": "d08300eb186d59986db95f722e09a469a739f3d9d3a79f6d08a1891ace62ba5e",
+      "sizeBytes": 556
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00425.bin": {
+      "sha256": "414f134c8e0cfda6df8e3abc253228d5fd1d5dcdc38dbe05a464630cb0796d0c",
+      "sizeBytes": 564
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00426.bin": {
+      "sha256": "5cc15f0a8d07364903be12fff670fcb1959f5dd6aa4bd934b6ca28e2cc298bb5",
+      "sizeBytes": 592
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00427.bin": {
+      "sha256": "fbfcf3ef89ad035291d7e57d8833bb707096562ed55cc2b0a436d88eba7693c2",
+      "sizeBytes": 512
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00429.bin": {
+      "sha256": "b3939296d364304c9dd038682e9c67d73a6aae7b8b197dbeeda8950fd5c13380",
+      "sizeBytes": 492
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0042a.bin": {
+      "sha256": "30552bac9a2958c30035bc4c459ba72e0238551d2b1314623d6ef1adc7146610",
+      "sizeBytes": 612
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00439.bin": {
+      "sha256": "ddfaeb08d97a9758c656b6803013b16eff0399aa6111cdce11eaabaa6ebf0178",
+      "sizeBytes": 576
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0043e.bin": {
+      "sha256": "3f76260c86426121c26d5fc0cc78f73115c8d758eede99522c62368ffe0fab50",
+      "sizeBytes": 524
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00441.bin": {
+      "sha256": "416e9c3e5c6866749e3d77d96f72a7d0877b78918b1b1e6d86aa710df1170c0e",
+      "sizeBytes": 580
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00445.bin": {
+      "sha256": "33a28aaf3eb29f871f3cafd678c55dee8c2f38b7da6baacc5ef77102f35c3aed",
+      "sizeBytes": 592
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00447.bin": {
+      "sha256": "f5854c56ef22faa3c573d25b98643b1c05b572c2cfca72d18648e44e1d029d0b",
+      "sizeBytes": 520
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00449.bin": {
+      "sha256": "2e037aec8cf38f6c4b204caf6f8ba656eecc0556bfd537f73cebfee4057a9fae",
+      "sizeBytes": 564
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0044a.bin": {
+      "sha256": "73fd0572f717b4dfa6cce0a64aa28adc3132559a5e85812c3cc4092d851adda3",
+      "sizeBytes": 636
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0044b.bin": {
+      "sha256": "38e7cf8bbf1f83f9a8657e3c252255a90b040337bfe69cc2ce2b9b3bceb306ce",
+      "sizeBytes": 588
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0044c.bin": {
+      "sha256": "a5b9e0004bad82a111f23ff13d2a191ad795101cf2df32754b2f8990f41c140d",
+      "sizeBytes": 616
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0044e.bin": {
+      "sha256": "3f2714c7cc75eeed56e3d64e35474b4b85c3d0cb23e42c2f78e38c085627c845",
+      "sizeBytes": 544
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0045e.bin": {
+      "sha256": "d2f5f4f6697a003a89ee305e592da06feee8e2cb2aa58b91f4ab1d1ca3f15e76",
+      "sizeBytes": 452
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00464.bin": {
+      "sha256": "a120016f7334d1e4d2121af708f078238722db4e823b3de3ebf7ed91827cd646",
+      "sizeBytes": 592
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00804.bin": {
+      "sha256": "4fac81b7ac93840df7b8d5087d00d77288dba57faebd48c92dd4be156dd1f179",
+      "sizeBytes": 368
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00809.bin": {
+      "sha256": "a912fde2a79b906128ae612cf51572de7c78ebfa1bc385d6b08d10bb5ed6c1c0",
+      "sizeBytes": 496
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0080a.bin": {
+      "sha256": "3432319d143656d856a800bd32ab9088df5788bb9e1fa1c36f317ce6c76fcf8a",
+      "sizeBytes": 516
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00816.bin": {
+      "sha256": "c87849e51abc85f6fbd8c441214e4ea6a3c0dc70ba632b7ea842ae591233723b",
+      "sizeBytes": 536
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG0081a.bin": {
+      "sha256": "ffb6072bf50ee0f2ebac82a77a3c75d0dac27b32f69b3b6cfda23a65a3b70582",
+      "sizeBytes": 556
+    },
+    "third_party/win_build_output/mc/remoting/host/win/MSG00c0a.bin": {
+      "sha256": "74fa22d1115621a7aa6eda4b001503f37c91f134c33806b17b4a6d55bdf97415",
+      "sizeBytes": 512
+    },
+    "third_party/win_build_output/midl/chrome/browser/browser_switcher/bho/arm64/ie_bho_idl.tlb": {
+      "sha256": "33862ecd10a179e1700d2373c97189dd69b69968c96eb32ea57b6e0e59e1ce77",
+      "sizeBytes": 1732
+    },
+    "third_party/win_build_output/midl/chrome/browser/browser_switcher/bho/x64/ie_bho_idl.tlb": {
+      "sha256": "33862ecd10a179e1700d2373c97189dd69b69968c96eb32ea57b6e0e59e1ce77",
+      "sizeBytes": 1732
+    },
+    "third_party/win_build_output/midl/chrome/browser/browser_switcher/bho/x86/ie_bho_idl.tlb": {
+      "sha256": "65ad4204decf5f26125ee06411677dca9b4577bf844eb7f0f93bc0ba5dcd446b",
+      "sizeBytes": 1732
+    },
+    "third_party/win_build_output/midl/chrome/credential_provider/gaiacp/arm64/gaia_credential_provider.tlb": {
+      "sha256": "1516f3a8c106824f11ada6f0b44856a93c3116adf02b82571ae4c0e103c017db",
+      "sizeBytes": 2000
+    },
+    "third_party/win_build_output/midl/chrome/credential_provider/gaiacp/x64/gaia_credential_provider.tlb": {
+      "sha256": "1516f3a8c106824f11ada6f0b44856a93c3116adf02b82571ae4c0e103c017db",
+      "sizeBytes": 2000
+    },
+    "third_party/win_build_output/midl/chrome/credential_provider/gaiacp/x86/gaia_credential_provider.tlb": {
+      "sha256": "30d8eb46cbb27050105a441b37b893849aba0ed4e809a0db9f719a409cdfd58e",
+      "sizeBytes": 2000
+    },
+    "third_party/win_build_output/midl/chrome/elevation_service/arm64/elevation_service_idl.tlb": {
+      "sha256": "07a3785fb320f8c5921a37780f125a61c0bd0266ed86689f1cdba1de48a63fb4",
+      "sizeBytes": 5184
+    },
+    "third_party/win_build_output/midl/chrome/elevation_service/x64/elevation_service_idl.tlb": {
+      "sha256": "07a3785fb320f8c5921a37780f125a61c0bd0266ed86689f1cdba1de48a63fb4",
+      "sizeBytes": 5184
+    },
+    "third_party/win_build_output/midl/chrome/elevation_service/x86/elevation_service_idl.tlb": {
+      "sha256": "fbde57faa286dba3f943186c3a6fae7fd886b65fa0edf88e7e4fbe34f81a7ed7",
+      "sizeBytes": 5184
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_idl.tlb": {
+      "sha256": "06ccb1df5ae3c95623b331edbfd56238eb55ba5df2588483c47f78e000926e1a",
+      "sizeBytes": 14120
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_idl_system.tlb": {
+      "sha256": "e15f85dd7d21f974a10a9d318cd490ae5022eda4dad5075531dbfe0c1f1a4220",
+      "sizeBytes": 9096
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_idl_user.tlb": {
+      "sha256": "defe8193c399586f42098223b98ab2fc40a7b01c38f5a251be69bf8fcc78cd18",
+      "sizeBytes": 8972
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_internal_idl.tlb": {
+      "sha256": "507bf280d5a19abfc0938415c5d330c8e0c93e788a58de2cd709ca9c266fc47e",
+      "sizeBytes": 3004
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_internal_idl_system.tlb": {
+      "sha256": "3ba402d9b59a3c6f1c9a437efa6146e5144035997900ce71dba2ca9faa56d8ca",
+      "sizeBytes": 2436
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_internal_idl_user.tlb": {
+      "sha256": "0aaefddf05a6a58bd7003503284fdc14f00f7123ff07d4a97b64917eb3cba144",
+      "sizeBytes": 2420
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_legacy_idl.tlb": {
+      "sha256": "64f87297b079a37220f0715263a1023572e7aecded3db2477056a8bb0a597a4c",
+      "sizeBytes": 30220
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_legacy_idl_system.tlb": {
+      "sha256": "1d4956a0d760ec0f0175f74a03aeab98e2b2f6da6c10fdda60782a0d1ed69420",
+      "sizeBytes": 22616
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/arm64/updater_legacy_idl_user.tlb": {
+      "sha256": "f17719b68381ecb6da80e784f5da283342c9ce5ebfc1298d6c7f741683b5eda6",
+      "sizeBytes": 20888
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_idl.tlb": {
+      "sha256": "06ccb1df5ae3c95623b331edbfd56238eb55ba5df2588483c47f78e000926e1a",
+      "sizeBytes": 14120
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_idl_system.tlb": {
+      "sha256": "e15f85dd7d21f974a10a9d318cd490ae5022eda4dad5075531dbfe0c1f1a4220",
+      "sizeBytes": 9096
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_idl_user.tlb": {
+      "sha256": "defe8193c399586f42098223b98ab2fc40a7b01c38f5a251be69bf8fcc78cd18",
+      "sizeBytes": 8972
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_internal_idl.tlb": {
+      "sha256": "507bf280d5a19abfc0938415c5d330c8e0c93e788a58de2cd709ca9c266fc47e",
+      "sizeBytes": 3004
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_internal_idl_system.tlb": {
+      "sha256": "3ba402d9b59a3c6f1c9a437efa6146e5144035997900ce71dba2ca9faa56d8ca",
+      "sizeBytes": 2436
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_internal_idl_user.tlb": {
+      "sha256": "0aaefddf05a6a58bd7003503284fdc14f00f7123ff07d4a97b64917eb3cba144",
+      "sizeBytes": 2420
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl.tlb": {
+      "sha256": "64f87297b079a37220f0715263a1023572e7aecded3db2477056a8bb0a597a4c",
+      "sizeBytes": 30220
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_system.tlb": {
+      "sha256": "1d4956a0d760ec0f0175f74a03aeab98e2b2f6da6c10fdda60782a0d1ed69420",
+      "sizeBytes": 22616
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_user.tlb": {
+      "sha256": "f17719b68381ecb6da80e784f5da283342c9ce5ebfc1298d6c7f741683b5eda6",
+      "sizeBytes": 20888
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_idl.tlb": {
+      "sha256": "214b989b36bb0573c9dd37ec4ac79202d9d53c8b3ad1ee4aed0e0ba777d6c401",
+      "sizeBytes": 14120
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_idl_system.tlb": {
+      "sha256": "6a61f47bdb9cfbffc9013a1a3f095819d73c81e8d9ac6db702cc78264f38677d",
+      "sizeBytes": 9096
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_idl_user.tlb": {
+      "sha256": "08739a90117538903c7cc56f191740f1f2615d79f87c7f06790e12231ec9d8c2",
+      "sizeBytes": 8972
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_internal_idl.tlb": {
+      "sha256": "9bd92911d385db4e8f24137a850dce8f3eff708d6c2304ffe700c08839bad3c0",
+      "sizeBytes": 3004
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_internal_idl_system.tlb": {
+      "sha256": "044d9735aa17aaa54971345740c0a883bd802606cbfa085de870667e857c1d98",
+      "sizeBytes": 2436
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_internal_idl_user.tlb": {
+      "sha256": "e1977c05b2263c29ccf42b1dc59877a1b947d629d627fa2674c8ded9ac99a401",
+      "sizeBytes": 2420
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_legacy_idl.tlb": {
+      "sha256": "f59815c350917fefe3b43cf6437e9de685c57ad9c6f49b51cb87d6f7077dc0ad",
+      "sizeBytes": 30220
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_legacy_idl_system.tlb": {
+      "sha256": "e0a9492f5a73225415b011f8616eae1e36528a8fe3c64d4a9d620cc7b756efd1",
+      "sizeBytes": 22616
+    },
+    "third_party/win_build_output/midl/chrome/updater/app/server/win/x86/updater_legacy_idl_user.tlb": {
+      "sha256": "5b686a0d1ef5be233f4525239a8cda1af71aea2ba17acda02c92dbcb46e65494",
+      "sizeBytes": 20888
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/arm64/tracing_service_idl.tlb": {
+      "sha256": "61234fefafc18a493ff778ad37cee7ced59a3b606f5eb6066e43fba5b87c8bf5",
+      "sizeBytes": 2732
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x64/tracing_service_idl.tlb": {
+      "sha256": "61234fefafc18a493ff778ad37cee7ced59a3b606f5eb6066e43fba5b87c8bf5",
+      "sizeBytes": 2732
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x86/tracing_service_idl.tlb": {
+      "sha256": "fe98906951760f98cd557c6e679199b6656ff707c5edb1acca512f4483d9a640",
+      "sizeBytes": 2732
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/service_program/arm64/test_service_idl.tlb": {
+      "sha256": "307cb9d652ce6660e37d29ef7b9498bd1c1defb64852319e18b6ae14a11b2594",
+      "sizeBytes": 2148
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/service_program/x64/test_service_idl.tlb": {
+      "sha256": "307cb9d652ce6660e37d29ef7b9498bd1c1defb64852319e18b6ae14a11b2594",
+      "sizeBytes": 2148
+    },
+    "third_party/win_build_output/midl/chrome/windows_services/service_program/x86/test_service_idl.tlb": {
+      "sha256": "f8dc1a67ffdb7f5a1bb29e2cea92185cf905d144c07ac31cb8862fec60cf7333",
+      "sizeBytes": 2148
+    },
+    "third_party/win_build_output/midl/remoting/host/win/arm64/chromoting_lib.tlb": {
+      "sha256": "bb705b9a6e2882257ed7ae4fc2e1277bdf8095abca0e0988b96bed5d1c2e2ca9",
+      "sizeBytes": 3196
+    },
+    "third_party/win_build_output/midl/remoting/host/win/x64/chromoting_lib.tlb": {
+      "sha256": "bb705b9a6e2882257ed7ae4fc2e1277bdf8095abca0e0988b96bed5d1c2e2ca9",
+      "sizeBytes": 3196
+    },
+    "third_party/win_build_output/midl/remoting/host/win/x86/chromoting_lib.tlb": {
+      "sha256": "457a44c7bfa2077fca8d4e3cbb2555861556e422eeb8bdf7afe7971e3e5f325f",
+      "sizeBytes": 3196
+    },
+    "third_party/win_build_output/midl/third_party/iaccessible2/arm64/ia2_api_all.tlb": {
+      "sha256": "5d2e69675de464d3c781234a7f800a82504db3201cd17380f5a9e948cdda2382",
+      "sizeBytes": 29652
+    },
+    "third_party/win_build_output/midl/third_party/iaccessible2/x64/ia2_api_all.tlb": {
+      "sha256": "5d2e69675de464d3c781234a7f800a82504db3201cd17380f5a9e948cdda2382",
+      "sizeBytes": 29652
+    },
+    "third_party/win_build_output/midl/third_party/iaccessible2/x86/ia2_api_all.tlb": {
+      "sha256": "3552bd8fcaedd745b5bbec418209d9bc574f2193d229f282a7b991527a5e80e7",
+      "sizeBytes": 29652
+    }
+  }
+}
