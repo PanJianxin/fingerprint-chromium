@@ -1,0 +1,2123 @@
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/chrome_browser_main.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/panda_native_control.h"
++#endif
+ 
+ #include <memory>
+ #include <string>
+@@ -1619,6 +1622,9 @@
+ 
+ void ChromeBrowserMainParts::PreBrowserStart() {
+   TRACE_EVENT0("startup", "ChromeBrowserMainParts::PreBrowserStart");
++#if BUILDFLAG(IS_MAC)
++  panda_native_control::Initialize();
++#endif
+   for (auto& chrome_extra_part : chrome_extra_parts_) {
+     chrome_extra_part->PreBrowserStart();
+   }
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -2,6 +2,10 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "content/public/browser/panda_space_config.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "chrome/browser/net/profile_network_context_service.h"
+ 
+ #include <memory>
+@@ -1459,6 +1463,37 @@
+   }
+ 
+   proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
++  const auto& panda_config = content::panda::GetSpaceConfig(profile_->GetPath());
++  if (panda_config.enabled) {
++    net::ProxyConfig proxy_config;
++    if (!panda_config.proxy_server.empty()) {
++      proxy_config.proxy_rules().ParseFromString(panda_config.proxy_server);
++      proxy_config.proxy_rules().bypass_rules.ParseFromString(
++          panda_config.proxy_bypass_list);
++    }
++    network_context_params->proxy_config_client_receiver.reset();
++    network_context_params->proxy_config_poller_client.reset();
++    network_context_params->initial_proxy_config = net::ProxyConfigWithAnnotation(
++        proxy_config, net::DefineNetworkTrafficAnnotation("panda_profile_proxy", R"(
++          semantics {
++            sender: "PandaBrowser profile proxy"
++            description: "Routes this managed profile through its configured proxy."
++            trigger: "User or local management API opens a managed profile."
++            data: "Browser requests from this profile."
++            destination: OTHER
++            destination_other: "User-configured proxy server."
++          }
++          policy {
++            cookies_allowed: YES
++            cookies_store: "This profile only."
++            setting: "The instance proxy configuration in PandaBrowser."
++            policy_exception_justification: "User-selected local browser configuration."
++          })"));
++    if (const auto* ua = panda_config.switches.FindString("user-agent"))
++      network_context_params->user_agent = *ua;
++    if (const auto* language = panda_config.switches.FindString("accept-lang"))
++      network_context_params->accept_language = *language;
++  }
+ 
+   network_context_params->enable_certificate_reporting = true;
+ 
+diff --git a/chrome/browser/panda_native_control.h b/chrome/browser/panda_native_control.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/panda_native_control.h
+@@ -0,0 +1,367 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_PANDA_NATIVE_CONTROL_H_
++#define CHROME_BROWSER_PANDA_NATIVE_CONTROL_H_
++
++#include <sys/socket.h>
++#include <unistd.h>
++#include <errno.h>
++#include <array>
++#include <map>
++#include <set>
++#include "ui/base/base_window.h"
++#include "base/command_line.h"
++#include "base/files/scoped_file.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/process/process_handle.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_navigator.h"
++#include "chrome/browser/ui/browser_navigator_params.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
++#include "components/keep_alive_registry/keep_alive_types.h"
++#include "components/keep_alive_registry/scoped_keep_alive.h"
++#include "content/public/browser/panda_space_config.h"
++
++namespace panda_native_control {
++inline constexpr size_t kMaxMessageBytes = 1024 * 1024;
++
++// The inherited private socket carries lifecycle/Agent metadata only. Readers
++// and writers block exclusively on background sequences, never the UI thread.
++class Channel : public base::RefCountedThreadSafe<Channel> {
++ public:
++  explicit Channel(int descriptor)
++      : descriptor_(descriptor), writer_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {
++    int yes = 1;
++    setsockopt(descriptor_.get(), SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
++    timeval timeout{2,0};
++    setsockopt(descriptor_.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++  }
++  void Start(scoped_refptr<base::SingleThreadTaskRunner> ui,
++             base::RepeatingCallback<void(std::string)> receive,
++             base::OnceClosure disconnected) {
++    base::ThreadPool::PostTask(FROM_HERE,
++        {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++        base::BindOnce(&Channel::Read, base::RetainedRef(this), std::move(ui),
++                       std::move(receive), std::move(disconnected)));
++  }
++  void Send(base::DictValue message) {
++    auto json = base::WriteJson(message);
++    if (!json || json->size() > kMaxMessageBytes) return;
++    json->push_back('\n');
++    writer_->PostTask(FROM_HERE, base::BindOnce(&Channel::Write,
++        base::RetainedRef(this), std::move(*json)));
++  }
++  void Disconnect() { shutdown(descriptor_.get(), SHUT_RDWR); }
++ private:
++  friend class base::RefCountedThreadSafe<Channel>;
++  ~Channel() = default;
++  void Write(std::string data) {
++    size_t offset = 0;
++    while (offset < data.size()) {
++      const auto count = send(descriptor_.get(), data.data()+offset,
++                              data.size()-offset, 0);
++      if (count < 0 && errno == EINTR) continue;
++      if (count <= 0) { Disconnect(); return; }
++      offset += count;
++    }
++  }
++  void Read(scoped_refptr<base::SingleThreadTaskRunner> ui,
++            base::RepeatingCallback<void(std::string)> receive,
++            base::OnceClosure disconnected) {
++    std::array<char,16384> bytes;
++    std::string pending;
++    while (true) {
++      const auto count = recv(descriptor_.get(),bytes.data(),bytes.size(),0);
++      if (count < 0 && errno == EINTR) continue;
++      if (count <= 0) break;
++      pending.append(bytes.data(),count);
++      size_t newline;
++      while ((newline=pending.find('\n')) != std::string::npos) {
++        if (newline > kMaxMessageBytes) { Disconnect(); return; }
++        auto line=pending.substr(0,newline);
++        pending.erase(0,newline+1);
++        ui->PostTask(FROM_HERE,base::BindOnce(receive,std::move(line)));
++      }
++      if (pending.size() > kMaxMessageBytes) { Disconnect(); break; }
++    }
++    ui->PostTask(FROM_HERE,std::move(disconnected));
++  }
++  base::ScopedFD descriptor_;
++  scoped_refptr<base::SequencedTaskRunner> writer_;
++};
++
++class Controller : public BrowserCollectionObserver {
++ public:
++  explicit Controller(int descriptor)
++      : keep_alive_(std::make_unique<ScopedKeepAlive>(
++          KeepAliveOrigin::BROWSER, KeepAliveRestartOption::DISABLED)),
++        channel_(base::MakeRefCounted<Channel>(descriptor)) {
++    observation_.Observe(GlobalBrowserCollection::GetInstance());
++    PandaSetSpaceActionHandler(base::BindRepeating(&Controller::Event,
++                                                  weak_.GetWeakPtr()));
++    Event("hostReady",base::DictValue().Set("protocolVersion",1));
++    channel_->Start(base::SingleThreadTaskRunner::GetCurrentDefault(),
++        base::BindRepeating(&Controller::Receive,weak_.GetWeakPtr()),
++        base::BindOnce(&Controller::Shutdown,weak_.GetWeakPtr()));
++  }
++  void OnBrowserClosed(BrowserWindowInterface* browser) override {
++    const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++    if (!config.enabled || stopping_) return;
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
++        base::BindOnce(&Controller::RetireIfClosed,weak_.GetWeakPtr(),
++                       config.instance_id,0));
++  }
++ private:
++  BrowserWindowInterface* FindBrowser(const std::string& id) {
++    BrowserWindowInterface* found=nullptr;
++    GlobalBrowserCollection::GetInstance()->ForEach(
++        [&](BrowserWindowInterface* browser) {
++          const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++          if (config.enabled && config.instance_id == id) { found=browser; return false; }
++          return true;
++        },BrowserCollection::Order::kActivation);
++    return found;
++  }
++  std::vector<BrowserWindowInterface*> FindBrowsers(const std::string& id) {
++    std::vector<BrowserWindowInterface*> result;
++    GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* browser) {
++      const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++      if (config.enabled && config.instance_id == id) result.push_back(browser);
++      return true;
++    });
++    return result;
++  }
++  void Reply(base::Value id,base::DictValue result) {
++    channel_->Send(base::DictValue().Set("id",std::move(id)).Set("result",std::move(result)));
++  }
++  void Error(base::Value id,const std::string& code) {
++    channel_->Send(base::DictValue().Set("id",std::move(id)).Set("error",
++        base::DictValue().Set("code",code)));
++  }
++  void Event(std::string event,base::DictValue params) {
++    if (!stopping_) channel_->Send(base::DictValue().Set("event",std::move(event))
++                                    .Set("params",std::move(params)));
++  }
++  void Receive(std::string text) {
++    if (stopping_) return;
++    auto request=base::JSONReader::ReadDict(text,base::JSON_PARSE_RFC);
++    if (!request) { Shutdown(); return; }
++    auto* id=request->Find("id");
++    const auto* method=request->FindString("method");
++    const auto* params=request->FindDict("params");
++    base::DictValue empty;
++    if (!params) params=&empty;
++    if (!id || !method) { Shutdown(); return; }
++    if (*method == "openInstance") { Open(id->Clone(),*params); return; }
++    if (*method == "shutdown") {
++      Reply(id->Clone(),base::DictValue());
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,base::BindOnce(&Controller::Shutdown,weak_.GetWeakPtr()),
++          base::Milliseconds(30));
++      return;
++    }
++    if (*method == "showOverview") {
++      BrowserWindowInterface* current=nullptr;
++      GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* browser) {
++        current=browser; return false;
++      },BrowserCollection::Order::kActivation);
++      if (!current) {
++        auto* profile=ProfileManager::GetLastUsedProfileIfLoaded();
++        if (profile) current=chrome::OpenEmptyWindow(profile,false);
++      }
++      if (!current) { Error(id->Clone(),"hostWindowUnavailable"); return; }
++      current->GetWindow()->Activate();
++      PandaShowSpaceOverview(current);
++      Reply(id->Clone(),base::DictValue()); return;
++    }
++    const auto* instance_id=params->FindString("instanceId");
++    if (!instance_id) { Error(id->Clone(),"instanceRequired"); return; }
++    if (*method == "closeInstance") {
++      if (!instances_.contains(*instance_id)) {
++        Reply(id->Clone(),base::DictValue()); return;
++      }
++      close_requests_[*instance_id].push_back(id->Clone());
++      if (opening_.contains(*instance_id)) { cancelled_.insert(*instance_id); return; }
++      const auto windows=FindBrowsers(*instance_id);
++      for (auto* browser:windows) chrome::CloseWindow(browser);
++      RetireIfClosed(*instance_id,0);
++      return;
++    }
++    auto* browser=FindBrowser(*instance_id);
++    if (!browser) { Error(id->Clone(),"instanceNotRunning"); return; }
++    if (*method == "setInstanceMetadata") {
++      auto entry = content::panda::SpaceConfigs().find(browser->GetProfile()->GetPath());
++      if (entry != content::panda::SpaceConfigs().end()) {
++        if (const auto* ip = params->FindString("exitIp")) entry->second.exit_ip = ip->substr(0,64);
++        if (const auto* name = params->FindString("templateName")) entry->second.template_name = name->substr(0,160);
++      }
++      for (auto* window : FindBrowsers(*instance_id)) PandaRefreshSpaceIdentity(window);
++      Reply(id->Clone(),base::DictValue()); return;
++    }
++    if (*method == "focusInstance") {
++      browser->GetWindow()->Activate();
++      Reply(id->Clone(),base::DictValue()); return;
++    }
++    if (*method == "setAgentState") {
++      const auto coordinate = [&](const char* key) {
++        const auto* value = params->Find(key);
++        return value && value->is_int() ? value->GetInt() :
++            value && value->is_double() ? static_cast<int>(value->GetDouble()) : -1;
++      };
++      for (auto* window : FindBrowsers(*instance_id))
++        PandaSetSpaceAgentState(window,params->FindBool("active").value_or(false),
++            params->FindString("action")?*params->FindString("action"):"",
++            coordinate("x"),coordinate("y"));
++      Reply(id->Clone(),base::DictValue()); return;
++    }
++    Error(id->Clone(),"unknownMethod");
++  }
++  void Open(base::Value request_id,const base::DictValue& params) {
++    const auto* instance_id=params.FindString("instanceId");
++    const auto* profile_path=params.FindString("profilePath");
++    if (!instance_id || !profile_path || instance_id->empty()) {
++      Error(std::move(request_id),"invalidInstance"); return;
++    }
++    if (auto* browser=FindBrowser(*instance_id)) {
++      const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++      Reply(std::move(request_id),base::DictValue().Set("instanceId",*instance_id)
++          .Set("debugPort",config.debug_port).Set("pid",base::GetCurrentProcId()));
++      return;
++    }
++    if (opening_.contains(*instance_id) || instances_.contains(*instance_id)) {
++      Error(std::move(request_id),"instanceClosing"); return;
++    }
++    auto* manager=g_browser_process->profile_manager();
++    const base::FilePath path(*profile_path);
++    if (!manager || path.ReferencesParent() ||
++        path.DirName() != manager->user_data_dir() ||
++        !path.BaseName().AsUTF8Unsafe().starts_with("Panda-")) {
++      Error(std::move(request_id),"invalidProfilePath"); return;
++    }
++    opening_.insert(*instance_id);
++    instances_[*instance_id]=path;
++    manager->CreateProfileAsync(path,base::BindOnce(&Controller::Opened,
++        weak_.GetWeakPtr(),std::move(request_id),*instance_id,params.Clone()));
++  }
++  void Opened(base::Value request_id,std::string id,base::DictValue params,
++               Profile* profile) {
++    opening_.erase(id);
++    if (!profile) {
++      instances_.erase(id); cancelled_.erase(id);
++      auto requests = close_requests_.extract(id);
++      if (!requests.empty()) for (auto& request : requests.mapped()) Reply(std::move(request),base::DictValue());
++      Error(std::move(request_id),"profileLoadFailed"); return;
++    }
++    if (cancelled_.erase(id)) {
++      Error(std::move(request_id),"openCancelled"); RetireIfClosed(id,0); return;
++    }
++    const auto& config=content::panda::GetSpaceConfig(profile->GetPath());
++    if (!config.enabled || config.instance_id != id || config.debug_port <= 0) {
++      Error(std::move(request_id),"profileConfigurationMismatch"); RetireIfClosed(id,0); return;
++    }
++    // A persistent native host window remains behind the managed windows, so
++    // returning the last instance leaves the same visible Space host available.
++    const auto home_path = g_browser_process->profile_manager()->user_data_dir().AppendASCII("Default");
++    auto* home = g_browser_process->profile_manager()->GetProfileByPath(home_path);
++    bool has_home = false;
++    GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* window) {
++      if (window->GetProfile() == home) has_home = true;
++      return true;
++    });
++    if (home && !has_home) {
++      if (auto* window = chrome::OpenEmptyWindow(home,false)) PandaShowSpaceOverview(window);
++    }
++    auto* browser=chrome::OpenEmptyWindow(profile,false);
++    if (!browser) { Error(std::move(request_id),"windowCreationFailed"); RetireIfClosed(id,0); return; }
++    instances_[id]=profile->GetPath();
++    if (const auto* urls=params.FindList("startupUrls")) {
++      bool first=true;
++      for (const auto& value:*urls) {
++        if (!value.is_string()) continue;
++        GURL url(value.GetString());
++        if (!url.is_valid()) continue;
++        NavigateParams navigation(browser,url,ui::PAGE_TRANSITION_TYPED);
++        navigation.disposition=first?WindowOpenDisposition::CURRENT_TAB:
++            WindowOpenDisposition::NEW_BACKGROUND_TAB;
++        navigation.window_action=NavigateParams::WindowAction::kNoAction;
++        Navigate(&navigation); first=false;
++      }
++    }
++    Reply(std::move(request_id),base::DictValue().Set("instanceId",id)
++        .Set("debugPort",config.debug_port).Set("pid",base::GetCurrentProcId()));
++  }
++  void RetireIfClosed(std::string id,int attempt) {
++    if (stopping_ || !instances_.contains(id) || retiring_.contains(id)) return;
++    if (FindBrowser(id)) return;
++    retiring_.insert(id);
++    PandaCloseManagedProfile(instances_.at(id),base::BindOnce(
++        &Controller::Retired,weak_.GetWeakPtr(),id,attempt));
++  }
++  void Retired(std::string id,int attempt,bool closed) {
++    retiring_.erase(id);
++    if (!closed && attempt < 100) {
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,base::BindOnce(&Controller::RetireIfClosed,weak_.GetWeakPtr(),
++              id,attempt+1),base::Milliseconds(100));
++      return;
++    }
++    if (closed) {
++      instances_.erase(id);
++      content::panda::ActiveAgentInstances().erase(id);
++      // Queue the close event before its reply on the same writer sequence.
++      // The manager must retire this generation before a same-ID reopen.
++      Event("instanceClosed",base::DictValue().Set("instanceId",id));
++    }
++    auto requests=close_requests_.extract(id);
++    if (!requests.empty()) for (auto& request:requests.mapped()) {
++      if (closed) Reply(std::move(request),base::DictValue());
++      else Error(std::move(request),"profileStillInUse");
++    }
++
++  }
++  void Shutdown() {
++    if (stopping_) return;
++    stopping_=true;
++    PandaSetSpaceActionHandler({});
++    channel_->Disconnect();
++    observation_.Reset();
++    keep_alive_.reset();
++    chrome::ExitIgnoreUnloadHandlers();
++  }
++  bool stopping_=false;
++  std::unique_ptr<ScopedKeepAlive> keep_alive_;
++  scoped_refptr<Channel> channel_;
++  std::map<std::string,base::FilePath> instances_;
++  std::set<std::string> opening_,retiring_,cancelled_;
++  std::map<std::string,std::vector<base::Value>> close_requests_;
++  base::ScopedObservation<GlobalBrowserCollection,BrowserCollectionObserver>
++      observation_{this};
++  base::WeakPtrFactory<Controller> weak_{this};
++};
++
++inline void Initialize() {
++  const auto* command=base::CommandLine::ForCurrentProcess();
++  if (!command->HasSwitch("panda-native-space")) return;
++  int fd=0;
++  if (!base::StringToInt(command->GetSwitchValueASCII("panda-control-fd"),&fd) || fd<3)
++    return;
++  static base::NoDestructor<std::unique_ptr<Controller>> controller;
++  if (!*controller) *controller=std::make_unique<Controller>(fd);
++}
++}  // namespace panda_native_control
++#endif
+diff --git a/chrome/browser/profiles/profile_impl.cc b/chrome/browser/profiles/profile_impl.cc
+--- a/chrome/browser/profiles/profile_impl.cc
++++ b/chrome/browser/profiles/profile_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/profiles/profile_impl.h"
++#include "content/public/browser/panda_space_config.h"
+ 
+ #include <stddef.h>
+ 
+@@ -1138,6 +1139,14 @@
+ }
+ 
+ void ProfileImpl::OnPrefsLoaded(CreateMode create_mode, bool success) {
++  if (success && base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    ScopedAllowBlockingForProfile allow_profile_configuration;
++    std::string config;
++    base::ReadFileToStringWithMaxSize(
++        GetPath().AppendASCII("pandaEnvironment.json"), &config, 65536);
++    content::panda::InitializeSpaceConfig(GetPath(), config);
++  }
++
+   TRACE_EVENT0("browser", "ProfileImpl::OnPrefsLoaded");
+   if (!success) {
+     if (delegate_)
+diff --git a/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc b/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
+--- a/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
++++ b/chrome/browser/ui/bookmarks/bookmark_bar_controller.cc
+@@ -69,6 +69,12 @@
+ 
+   // Set up preference observer for bookmark bar visibility.
+   Profile* profile = browser_->GetProfile();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    // The AI browser starts with two chrome rows. This changes only the default:
++    // an explicit user preference (including the bookmark shortcut) still wins.
++    profile->GetPrefs()->SetDefaultPrefValue(
++        bookmarks::prefs::kShowBookmarkBar, base::Value(false));
++  }
+   pref_change_registrar_.Init(profile->GetPrefs());
+   pref_change_registrar_.Add(
+       bookmarks::prefs::kShowBookmarkBar,
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1,3 +1,4 @@
++#include "content/public/browser/panda_space_config.h"
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+@@ -574,6 +575,18 @@
+     int id,
+     WindowOpenDisposition disposition,
+     base::TimeTicks time_stamp) {
++  // The persistent host Profile is an overview container, not an unproxied
++  // browsing environment. Native page commands remain available on instances.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      !content::panda::GetSpaceConfig(browser_->profile()->GetPath()).enabled) {
++    switch (id) {
++      case IDC_NEW_TAB: case IDC_NEW_WINDOW: case IDC_NEW_INCOGNITO_WINDOW:
++      case IDC_OPEN_FILE: case IDC_OPEN_CURRENT_URL: case IDC_FOCUS_LOCATION:
++      case IDC_FOCUS_SEARCH: case IDC_HOME: case IDC_DUPLICATE_TAB:
++      case IDC_RESTORE_TAB:
++        return false;
++    }
++  }
+   // Doesn't go through the command_updater_ to avoid dealing with having a
+   // naming collision for ExecuteCommandWithDisposition (both
+   // CommandUpdaterDelegate and CommandUpdater declare this function so we
+diff --git a/chrome/browser/ui/browser_commands.cc b/chrome/browser/ui/browser_commands.cc
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -784,7 +784,8 @@
+   // Startup tabs could be created during browser creation. Add an empty tab
+   // only if no tabs are created.
+   if (browser->tab_strip_model()->empty()) {
+-    AddTabAt(browser, GURL(), -1, true);
++    AddTabAt(browser, base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")
++                          ? GURL("about:blank") : GURL(), -1, true);
+   }
+ 
+   browser->window()->Show();
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.h b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -33,6 +33,9 @@
+   BrowserWindowTouchBarController* GetTouchBarController() const;
+ 
+   // Overridden from views::NativeWidgetMac:
++  void Activate() override;
++  void Show(ui::mojom::WindowShowState show_state,
++            const gfx::Rect& restore_bounds) override;
+   int32_t SheetOffsetY() override;
+   void GetWindowFrameTitlebarHeight(bool* override_titlebar_height,
+                                     float* titlebar_height) override;
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -5,6 +5,10 @@
+ #import "chrome/browser/ui/views/frame/browser_native_widget_mac.h"
+ 
+ #import "base/apple/foundation_util.h"
++#include "content/public/browser/panda_space_config.h"
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
+@@ -58,6 +62,26 @@
+ 
+ namespace {
+ 
++void PandaHideSystemInstanceBar(NSWindow* window) {
++  if (!window) return;
++  NSWindow* selected = window.tabGroup.selectedWindow ?: window;
++  if (selected.tabGroup.isTabBarVisible) [selected toggleTabBar:nil];
++  const bool debug = base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space-debug-ui");
++  auto visit = [&](auto&& self, NSView* view, int depth) -> void {
++    if (!view || depth > 12) return;
++    NSString* name = NSStringFromClass(view.class);
++    if (debug) NSLog(@"Panda native chrome view: %@ hidden=%d", name, view.hidden);
++    // Full-size Chromium titlebars draw their own page tab strip. AppKit's
++    // instance strip otherwise overlays the toolbar when windows are grouped.
++    if ([name containsString:@"TabBar"] || [name containsString:@"TabGroupBar"]) {
++      view.hidden = YES;
++      view.accessibilityHidden = YES;
++    }
++    for (NSView* child in view.subviews) self(self, child, depth + 1);
++  };
++  visit(visit, selected.contentView.superview, 0);
++}
++
+ AppShimHost* GetHostForBrowser(BrowserView* browser_view) {
+   auto* const shim_manager = apps::AppShimManager::Get();
+   if (!browser_view || !shim_manager) {
+@@ -525,7 +549,49 @@
+   return nullptr;
+ }
+ 
++void BrowserNativeWidgetMac::Activate() {
++  views::NativeWidgetMac::Activate();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    __weak NSWindow* window = GetNSWindowHost()->GetInProcessNSWindow();
++    dispatch_async(dispatch_get_main_queue(), ^{ PandaHideSystemInstanceBar(window); });
++  }
++}
++
++void BrowserNativeWidgetMac::Show(ui::mojom::WindowShowState show_state,
++                                  const gfx::Rect& restore_bounds) {
++  views::NativeWidgetMac::Show(show_state, restore_bounds);
++  const auto& config = content::panda::GetSpaceConfig(
++      browser_view_->browser()->profile()->GetPath());
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    __weak NSWindow* weak_window = GetNSWindowHost()->GetInProcessNSWindow();
++    // AppKit creates its group tab bar while ordering the window. Hide it after
++    // that layout pass; the native Chromium overview owns instance navigation.
++    dispatch_async(dispatch_get_main_queue(), ^{
++      PandaHideSystemInstanceBar(weak_window);
++    });
++  }
++}
++
+ void BrowserNativeWidgetMac::OnWindowInitialized() {
++  const auto& config = content::panda::GetSpaceConfig(
++      browser_view_->browser()->profile()->GetPath());
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    NSWindow* window = GetNSWindowHost()->GetInProcessNSWindow();
++    window.tabbingIdentifier = base::SysUTF8ToNSString(
++        "PandaBrowser/NativeSpace");
++    window.tabbingMode = NSWindowTabbingModePreferred;
++    window.tab.title = base::SysUTF8ToNSString(config.name);
++    for (NSWindow* existing in NSApp.windows) {
++      if (existing != window &&
++          [existing.tabbingIdentifier isEqualToString:window.tabbingIdentifier]) {
++        NSWindow* selected = existing.tabGroup.selectedWindow ?: existing;
++        [existing addTabbedWindow:window ordered:NSWindowAbove];
++        existing.tabGroup.selectedWindow = selected;
++        break;
++      }
++    }
++    if (window.tabGroup.isTabBarVisible) [window toggleTabBar:nil];
++  }
+   if (auto* bridge = GetInProcessNSWindowBridge()) {
+     bridge->SetCommandDispatcher([[ChromeCommandDispatcherDelegate alloc] init],
+                                  [[BrowserWindowCommandHandler alloc] init]);
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2,7 +2,9 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "content/public/browser/panda_space_config.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ 
+ #include <stdint.h>
+ 
+@@ -404,6 +406,7 @@
+ using input::NativeWebKeyboardEvent;
+ using web_modal::WebContentsModalDialogHost;
+ 
++
+ namespace {
+ 
+ // The visible height of the shadow above the tabs. Clicks in this area are
+@@ -1567,6 +1570,10 @@
+ // BrowserView, BrowserWindow implementation:
+ 
+ void BrowserView::Show() {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    ShowInactive();
++    return;
++  }
+   // Attempts to show closed windows should no-op.
+   if (browser_widget_->IsClosed()) {
+     return;
+@@ -4808,6 +4815,7 @@
+ }
+ 
+ int BrowserView::NonClientHitTest(const gfx::Point& point) {
++  if (PandaSpaceOverviewIsVisible(browser())) return HTCLIENT;
+ #if BUILDFLAG(IS_MAC)
+   // The top container while in immersive fullscreen on macOS lives in another
+   // Widget (OverlayWidgetMac). This means that BrowserView does not need to
+diff --git a/chrome/browser/ui/views/frame/panda_space_controls.h b/chrome/browser/ui/views/frame/panda_space_controls.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_controls.h
+@@ -0,0 +1,343 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_CONTROLS_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_CONTROLS_H_
++
++#include <cmath>
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "base/no_destructor.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/views/frame/panda_space_overview.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
++#include "components/vector_icons/vector_icons.h"
++#include "components/zoom/zoom_controller.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/views/layout/flex_layout.h"
++#include "ui/views/view_class_properties.h"
++
++namespace panda_space_controls {
++inline auto& ActionHandler() {
++  static base::NoDestructor<PandaSpaceActionHandler> handler;
++  return *handler;
++}
++inline void Emit(std::string event, base::DictValue params) {
++  if (!ActionHandler().is_null())
++    ActionHandler().Run(std::move(event), std::move(params));
++}
++inline auto CreateInstanceAction() {
++  if (ActionHandler().is_null())
++    return panda_space_overview::CreateInstanceCallback();
++  return base::BindRepeating([](std::string template_id) {
++    Emit("createInstanceRequested", base::DictValue().Set("templateId", template_id));
++  });
++}
++
++class Control : public views::Button {
++ public:
++  METADATA_HEADER(Control, views::Button)
++ public:
++  explicit Control(BrowserView* browser_view)
++      : views::Button(base::BindRepeating([](BrowserView* view) {
++          PandaToggleSpaceOverview(view, CreateInstanceAction());
++        }, browser_view)), browser_view_(browser_view) {
++    const auto& config = content::panda::GetSpaceConfig(
++        browser_view->browser()->profile()->GetPath());
++    SetID(0x504102);
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" +
++        config.name + "\n" + config.exit_ip + "\n空间总览（⌥S）"));
++    GetViewAccessibility().SetName(base::UTF8ToUTF16(
++        "空间总览，" + config.name + "，" + config.exit_ip));
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 10), 9));
++    layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    auto* dot = AddChildView(std::make_unique<views::View>());
++    dot->SetPreferredSize(gfx::Size(7, 7));
++    dot->SetBackground(views::CreateRoundedRectBackground(
++        SkColorSetRGB(38, 113, 237), 4));
++    auto* identity = AddChildView(std::make_unique<views::Label>(
++        base::UTF8ToUTF16(config.enabled ? config.name : "空间总览")));
++    identity_label_ = identity;
++    identity->SetFontList(identity->font_list().DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    identity->SetEnabledColor(SkColorSetRGB(42, 50, 64));
++    identity->SetElideBehavior(gfx::ELIDE_TAIL);
++    layout->SetFlexForView(identity, 1);
++    {
++      auto* ip = AddChildView(std::make_unique<views::Label>(
++          base::UTF8ToUTF16(config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip)));
++      ip_label_ = ip;
++      ip->SetEnabledColor(SkColorSetRGB(104, 114, 130));
++      ip->SetElideBehavior(gfx::ELIDE_TAIL);
++      layout->SetFlexForView(ip, 1);
++    }
++    auto* icon = AddChildView(std::make_unique<views::ImageView>());
++    icon->SetImage(ui::ImageModel::FromVectorIcon(
++        kSavedTabGroupBarEverythingIcon, SkColorSetRGB(84, 99, 124), 18));
++    // Only the native button receives events; labels and icon never form a
++    // second hit target or an embedded browser.
++    for (const auto& child : children()) child->SetCanProcessEventsWithinSubtree(false);
++    SetPreferredSize(gfx::Size(config.enabled ? 260 : 120, 34));
++    SetProperty(views::kFlexBehaviorKey, views::FlexSpecification(
++        views::MinimumFlexSizeRule::kScaleToMinimum,
++        views::MaximumFlexSizeRule::kPreferred).WithOrder(1));
++    AddAccelerator(ui::Accelerator(ui::VKEY_S, ui::EF_ALT_DOWN));
++    UpdateBackground();
++  }
++  void RefreshIdentity() {
++    const auto& config = content::panda::GetSpaceConfig(
++        browser_view_->GetProfile()->GetPath());
++    identity_label_->SetText(base::UTF8ToUTF16(config.enabled ? config.name : "空间总览"));
++    ip_label_->SetText(base::UTF8ToUTF16(config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip));
++    SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" + config.name +
++                                    "\n" + config.exit_ip + "\n空间总览（⌥S）"));
++    PreferredSizeChanged();
++  }
++  gfx::Size GetMinimumSize() const override { return gfx::Size(72, 32); }
++  bool AcceleratorPressed(const ui::Accelerator&) override {
++    PandaToggleSpaceOverview(browser_view_, CreateInstanceAction());
++    return true;
++  }
++ private:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    UpdateBackground();
++  }
++  void UpdateBackground() {
++    SetBackground(views::CreateRoundedRectBackground(
++        GetState() == STATE_HOVERED ? SkColorSetRGB(233, 239, 249)
++                                   : SkColorSetRGB(246, 248, 252), 17));
++    SetBorder(views::CreateRoundedRectBorder(1, 17,
++        SkColorSetRGB(226, 232, 242)));
++  }
++  const raw_ptr<BrowserView> browser_view_;
++  raw_ptr<views::Label> identity_label_ = nullptr;
++  raw_ptr<views::Label> ip_label_ = nullptr;
++};
++
++BEGIN_METADATA(Control)
++END_METADATA
++
++inline constexpr int kAgentVisualId = 0x504100;
++inline constexpr int kAgentPillId = 0x504101;
++
++class AgentVisual : public views::View, public views::ViewObserver {
++ public:
++  METADATA_HEADER(AgentVisual, views::View)
++ public:
++  explicit AgentVisual(BrowserView* owner) : owner_(owner) {
++    SetID(kAgentVisualId);
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetCanProcessEventsWithinSubtree(false);
++    GetViewAccessibility().SetIsInvisible(true);
++    observation_.Observe(owner);
++    SetBoundsRect(owner->GetLocalBounds());
++    timer_.Start(FROM_HERE, base::Milliseconds(60), this, &AgentVisual::Tick);
++  }
++  void Update(const std::string& action, int x, int y) {
++    action_ = base::UTF8ToUTF16(action);
++    position_ = gfx::Point(x, y);
++    SchedulePaint();
++  }
++ private:
++  void Tick() { phase_ += .12f; if (IsDrawn()) SchedulePaint(); }
++  void OnViewBoundsChanged(views::View*) override {
++    SetBoundsRect(owner_->GetLocalBounds());
++  }
++  void OnViewIsDeleting(views::View*) override { observation_.Reset(); }
++  void OnPaint(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    const float pulse = .7f + .3f * std::sin(phase_);
++    for (int i = 8; i > 0; --i) {
++      flags.setStrokeWidth(i * 1.5f);
++      flags.setColor(SkColorSetARGB(static_cast<int>((12 + (8-i)*4) * pulse),
++                                  40, 118, 245));
++      gfx::RectF border(GetLocalBounds());
++      border.Inset(2);
++      canvas->DrawRoundRect(border, 12, flags);
++    }
++    if (!action_.empty() && position_.x() >= 0 && position_.y() >= 0) {
++      // API coordinates are CSS pixels in the actual page viewport. The
++      // contents container can have additional native insets or split views,
++      // so convert from the compositor view's screen bounds, including zoom.
++      auto* contents = owner_->GetActiveWebContents();
++      auto* page_view = contents ? contents->GetRenderWidgetHostView() : nullptr;
++      if (!page_view) return;
++      const double zoom = blink::ZoomLevelToZoomFactor(
++          zoom::ZoomController::GetZoomLevelForWebContents(contents));
++      gfx::Point point = page_view->GetViewBounds().origin();
++      point.Offset(static_cast<int>(std::lround(position_.x() * zoom)),
++                   static_cast<int>(std::lround(position_.y() * zoom)));
++      views::View::ConvertPointFromScreen(this, &point);
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      flags.setStrokeWidth(2);
++      flags.setColor(SkColorSetARGB(180, 38, 113, 237));
++      canvas->DrawCircle(gfx::PointF(point), 7 + 2*pulse, flags);
++      gfx::Rect tip(point.x()+14, point.y()+10, 160, 30);
++      tip.AdjustToFit(GetLocalBounds());
++      canvas->FillRect(tip, SkColorSetARGB(240, 255, 255, 255));
++      canvas->DrawStringRectWithFlags(action_, gfx::FontList(),
++          SkColorSetRGB(44, 53, 66), tip,
++          gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    }
++  }
++  const raw_ptr<BrowserView> owner_;
++  gfx::Point position_{-1,-1};
++  std::u16string action_;
++  float phase_ = 0;
++  base::RepeatingTimer timer_;
++  base::ScopedObservation<views::View, views::ViewObserver> observation_{this};
++};
++
++BEGIN_METADATA(AgentVisual)
++END_METADATA
++
++class TakeoverButton : public views::Button {
++ public:
++  METADATA_HEADER(TakeoverButton, views::Button)
++ public:
++  explicit TakeoverButton(PressedCallback callback)
++      : views::Button(std::move(callback)) {
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    SetPreferredSize(gfx::Size(64, 32));
++    GetViewAccessibility().SetName(u"接管");
++  }
++ private:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    gfx::RectF bounds(GetLocalBounds());
++    bounds.Inset(0.5f);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
++      flags.setColor(SkColorSetARGB(GetState() == STATE_PRESSED ? 42 : 24,
++                                  255, 255, 255));
++      canvas->DrawRoundRect(bounds, 8, flags);
++    }
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(SkColorSetARGB(HasFocus() ? 255 : 140, 255, 255, 255));
++    canvas->DrawRoundRect(bounds, 8, flags);
++    // This control belongs to a translucent native overlay. Paint the chosen
++    // white directly, without LabelButton/theme readability recoloring.
++    canvas->DrawStringRectWithFlags(u"接管", gfx::FontList(), SK_ColorWHITE,
++        GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER |
++                              gfx::Canvas::NO_SUBPIXEL_RENDERING);
++  }
++};
++BEGIN_METADATA(TakeoverButton)
++END_METADATA
++
++class AgentPill : public views::BoxLayoutView, public views::ViewObserver {
++ public:
++  METADATA_HEADER(AgentPill, views::BoxLayoutView)
++ public:
++  explicit AgentPill(BrowserView* owner) : owner_(owner) {
++    SetID(kAgentPillId);
++    // WebContents paints into its own compositor layer. A non-layered sibling
++    // can exist in AX yet paint underneath it; the takeover control must stay
++    // on a transparent native layer above the actual page.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetPreferredSize(gfx::Size(380, 48));
++    SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetInsideBorderInsets(gfx::Insets::VH(6, 12));
++    SetBetweenChildSpacing(12);
++    SetBackground(views::CreateRoundedRectBackground(
++        SkColorSetARGB(235, 42, 51, 65), 24));
++    auto* text = AddChildView(std::make_unique<views::BoxLayoutView>());
++    text->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    const auto& config = content::panda::GetSpaceConfig(owner->GetProfile()->GetPath());
++    auto* name = panda_space_overview::AddLabel(text,
++        base::UTF8ToUTF16(config.template_name + " · " + config.name),
++        SK_ColorWHITE, true);
++    name->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    name->SetAutoColorReadabilityEnabled(false);
++    auto* status = panda_space_overview::AddLabel(text, u"Agent 正在控制",
++        SkColorSetRGB(121, 174, 255));
++    status->SetAutoColorReadabilityEnabled(false);
++    SetFlexForView(text, 1);
++    auto* takeover = AddChildView(std::make_unique<TakeoverButton>(
++        base::BindRepeating(&AgentPill::TakeOver, base::Unretained(this))));
++    takeover->SetTooltipText(u"暂停 Agent，手动操作当前实例");
++    observation_.Observe(owner);
++    Position();
++  }
++ private:
++  void AddedToWidget() override {
++    views::BoxLayoutView::AddedToWidget();
++    Position();
++  }
++  void Position() { SetBounds(std::max(0,(owner_->width()-380)/2),
++                              std::max(0,owner_->height()-64),
++                              std::min(380,owner_->width()),48); }
++  void OnViewBoundsChanged(views::View*) override { Position(); }
++  void OnViewIsDeleting(views::View*) override { observation_.Reset(); }
++  void TakeOver() {
++    const auto& config = content::panda::GetSpaceConfig(owner_->GetProfile()->GetPath());
++    Emit("agentTakeover", base::DictValue().Set("instanceId", config.instance_id));
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce([](base::WeakPtr<BrowserView> owner) {
++          if (owner) PandaSetSpaceAgentState(owner->browser(), false, "", -1, -1);
++        }, owner_->GetAsWeakPtr()));
++  }
++  const raw_ptr<BrowserView> owner_;
++  base::ScopedObservation<views::View, views::ViewObserver> observation_{this};
++};
++BEGIN_METADATA(AgentPill)
++END_METADATA
++
++}  // namespace panda_space_controls
++
++void PandaSetSpaceActionHandler(PandaSpaceActionHandler handler) {
++  panda_space_controls::ActionHandler() = std::move(handler);
++}
++void PandaShowSpaceOverview(BrowserWindowInterface* browser) {
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser)) {
++    if (!PandaSpaceOverviewVisible(view))
++      PandaToggleSpaceOverview(view, panda_space_controls::CreateInstanceAction());
++  }
++}
++bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++  return view && PandaSpaceOverviewVisible(view);
++}
++void PandaRefreshSpaceIdentity(BrowserWindowInterface* browser) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view) return;
++  auto* control = view->GetViewByID(0x504102);
++  if (control) static_cast<panda_space_controls::Control*>(control)->RefreshIdentity();
++  for (const auto& [owner, overview] : panda_space_overview::OpenOverviews())
++    if (overview) PandaRefreshSpaceOverview(owner);
++}
++void PandaSetSpaceAgentState(BrowserWindowInterface* browser, bool active,
++                            const std::string& action, int x, int y) {
++  const auto& config = content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
++  if (active) content::panda::ActiveAgentInstances().insert(config.instance_id);
++  else content::panda::ActiveAgentInstances().erase(config.instance_id);
++  for (const auto& [owner, overview] : panda_space_overview::OpenOverviews())
++    if (overview) PandaRefreshSpaceOverview(owner);
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view) return;
++  auto* visual = view->GetViewByID(panda_space_controls::kAgentVisualId);
++  auto* pill = view->GetViewByID(panda_space_controls::kAgentPillId);
++  if (!active) {
++    if (visual) view->RemoveChildViewT(visual);
++    if (pill) view->RemoveChildViewT(pill);
++    return;
++  }
++  if (!visual) visual = view->AddChildView(
++      std::make_unique<panda_space_controls::AgentVisual>(view));
++  static_cast<panda_space_controls::AgentVisual*>(visual)->Update(action,x,y);
++  if (!pill) pill = view->AddChildView(
++      std::make_unique<panda_space_controls::AgentPill>(view));
++}
++#endif
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -0,0 +1,772 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_OVERVIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_OVERVIEW_H_
++
++#include <algorithm>
++#include <iterator>
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "chrome/browser/ui/thumbnails/thumbnail_image.h"
++#include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/panda_space_config.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/base/accelerators/accelerator.h"
++#include "ui/base/base_window.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/font.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/accessible_pane_view.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/focus/external_focus_tracker.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/view_observer.h"
++
++// This is an in-process native Views overview, not a screencast. The selected
++// Browser/Profile remains the owner of its real WebContents, input and tabs.
++// Only a reduced native thumbnail is copied into an overview card.
++namespace panda_space_overview {
++
++inline constexpr SkColor kSurface = SkColorSetRGB(247, 248, 250);
++inline constexpr SkColor kText = SkColorSetRGB(34, 39, 49);
++inline constexpr SkColor kMuted = SkColorSetRGB(113, 119, 131);
++inline constexpr SkColor kRule = SkColorSetRGB(228, 231, 236);
++inline constexpr SkColor kBlue = SkColorSetRGB(38, 113, 237);
++
++using CreateInstanceCallback = base::RepeatingCallback<void(std::string)>;
++
++class Overview;
++inline auto& OpenOverviews() {
++  static base::NoDestructor<std::map<BrowserView*, base::WeakPtr<Overview>>> open;
++  return *open;
++}
++
++struct Instance {
++  std::string id;
++  std::string template_id;
++  std::string template_name;
++  std::string name;
++  std::string exit_ip;
++  int tab_count = 0;
++  bool agent_active = false;
++  SkColor color = kBlue;
++  base::WeakPtr<content::WebContents> contents;
++};
++
++inline views::Label* AddLabel(views::View* parent,
++                             const std::u16string& text,
++                             SkColor color = kText,
++                             bool bold = false) {
++  auto* label = parent->AddChildView(std::make_unique<views::Label>(text));
++  // These labels are also used by transparent native overlays. Grayscale text
++  // does not sample the page behind a rounded/translucent compositor layer.
++  label->SetSubpixelRenderingEnabled(false);
++  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  label->SetEnabledColor(color);
++  label->SetElideBehavior(gfx::ELIDE_TAIL);
++  if (bold) {
++    label->SetFontList(label->font_list().DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++  }
++  return label;
++}
++
++class InstanceCard : public views::Button,
++                     public content::WebContentsObserver {
++ public:
++  METADATA_HEADER(InstanceCard, views::Button)
++ public:
++  InstanceCard(PressedCallback callback, const Instance& instance, bool selected)
++      : views::Button(std::move(callback)),
++        content::WebContentsObserver(instance.contents.get()),
++        selected_(selected), agent_active_(instance.agent_active) {
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    SetTooltipText(base::UTF8ToUTF16(instance.template_name + "\n" +
++                                   instance.name + "\n" + instance.exit_ip));
++    GetViewAccessibility().SetName(base::UTF8ToUTF16(
++        instance.name + "，" + instance.template_name + "，" +
++        instance.exit_ip + "，" + base::NumberToString(instance.tab_count) +
++        " 个页签"));
++    preview_ = AddChildView(std::make_unique<views::View>());
++    preview_->SetBackground(views::CreateRoundedRectBackground(SK_ColorWHITE, 10));
++    image_ = preview_->AddChildView(std::make_unique<views::ImageView>());
++    image_->SetCornerRadius(9);
++    empty_ = AddLabel(preview_, u"暂无页面预览", kMuted);
++    empty_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    if (agent_active_) {
++      agent_ = AddLabel(preview_, u"Agent 运行中", kBlue);
++      agent_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++      agent_->SetBackground(views::CreateRoundedRectBackground(SK_ColorWHITE, 12));
++      agent_->SetBorder(views::CreateRoundedRectBorder(1, 12, kRule));
++    }
++    dot_ = AddChildView(std::make_unique<views::View>());
++    dot_->SetBackground(views::CreateRoundedRectBackground(instance.color, 4));
++    name_ = AddLabel(this, base::UTF8ToUTF16(instance.name), kText, true);
++    count_ = AddLabel(this,
++        base::UTF8ToUTF16(base::NumberToString(instance.tab_count) + " 个页签"),
++        kMuted);
++    count_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    detail_ = AddLabel(this, base::UTF8ToUTF16(
++        instance.template_name + " · " +
++        (instance.exit_ip.empty() ? "尚未检测出口 IP" : instance.exit_ip)), kMuted);
++    UpdateBorder();
++
++    // The native tab helper already schedules/caches compositor thumbnails.
++    // Destroying the card destroys this subscription and releases that demand.
++    if (instance.contents) {
++      if (auto* helper = ThumbnailTabHelper::FromWebContents(
++              instance.contents.get())) {
++        thumbnail_ = helper->thumbnail();
++        subscription_ = thumbnail_->Subscribe();
++        subscription_->SetSizeHint(gfx::Size(460, 260));
++        subscription_->SetUncompressedImageCallback(base::BindRepeating(
++            &InstanceCard::OnThumbnail, weak_factory_.GetWeakPtr()));
++        thumbnail_->RequestThumbnailImage();
++      }
++    }
++    // Active tabs do not necessarily have a cached hover-card thumbnail. Take
++    // at most one native surface copy for this card instead of waiting for a
++    // tab switch or streaming page frames through any external process.
++    CaptureNativePreview();
++  }
++  ~InstanceCard() override {
++    Observe(nullptr);
++    weak_factory_.InvalidateWeakPtrs();
++    surface_capture_.RunAndReset();
++  }
++
++ private:
++  void DidStopLoading() override { CaptureNativePreview(); }
++  void DidFirstVisuallyNonEmptyPaint() override { CaptureNativePreview(); }
++  void OnVisibilityChanged(content::Visibility) override {
++    CaptureNativePreview();
++  }
++  void CaptureNativePreview() {
++    if (copy_pending_ || captured_native_preview_ ||
++        (thumbnail_ && thumbnail_->has_data()) || !web_contents()) {
++      return;
++    }
++    auto* view = web_contents()->GetRenderWidgetHostView();
++    if (!view || !view->IsSurfaceAvailableForCopy()) return;
++    const gfx::Size source = view->GetViewBounds().size();
++    if (source.IsEmpty()) return;
++    const double scale = std::min(460.0 / source.width(),
++                                  260.0 / source.height());
++    const gfx::Size target(std::max(1, static_cast<int>(source.width() * scale)),
++                           std::max(1, static_cast<int>(source.height() * scale)));
++    copy_pending_ = true;
++    surface_capture_ = web_contents()->IncrementCapturerCount(
++        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
++        /*is_activity=*/false);
++    view->CopyFromSurface(gfx::Rect(), target, base::Seconds(2),
++        base::BindPostTaskToCurrentDefault(base::BindOnce(
++            &InstanceCard::OnNativePreview, weak_factory_.GetWeakPtr())));
++  }
++  void OnNativePreview(const content::CopyFromSurfaceResult& result) {
++    copy_pending_ = false;
++    surface_capture_.RunAndReset();
++    if (!result.has_value() || result->bitmap.drawsNothing()) return;
++    captured_native_preview_ = true;
++    if (thumbnail_) thumbnail_->AssignSkBitmap(result->bitmap);
++    OnThumbnail(gfx::ImageSkia::CreateFrom1xBitmap(result->bitmap));
++  }
++  void OnThumbnail(gfx::ImageSkia image) {
++    if (image.isNull()) {
++      return;
++    }
++    image_->SetImage(ui::ImageModel::FromImageSkia(image));
++    empty_->SetVisible(false);
++    InvalidateLayout();
++  }
++  void StateChanged(ButtonState previous_state) override {
++    views::Button::StateChanged(previous_state);
++    UpdateBorder();
++  }
++  void UpdateBorder() {
++    const bool hovered = GetState() == STATE_HOVERED;
++    preview_->SetBorder(views::CreateRoundedRectBorder(
++        selected_ ? 2 : 1, 10,
++        selected_ || agent_active_ ? kBlue :
++            hovered ? SkColorSetRGB(179, 199, 228) : kRule));
++  }
++  void Layout(PassKey) override {
++    const int preview_height = std::max(80, width() * 9 / 16);
++    preview_->SetBounds(0, 0, width(), preview_height);
++    image_->SetBounds(2, 2, std::max(0, width() - 4), preview_height - 4);
++    const auto image = image_->GetImage();
++    if (!image.isNull() && image.width() > 0 && image.height() > 0) {
++      const double scale = std::min(
++          static_cast<double>(image_->width()) / image.width(),
++          static_cast<double>(image_->height()) / image.height());
++      image_->SetImageSize(gfx::Size(
++          std::max(1, static_cast<int>(image.width() * scale)),
++          std::max(1, static_cast<int>(image.height() * scale))));
++    }
++    empty_->SetBounds(12, preview_height / 2 - 10,
++                      std::max(0, width() - 24), 20);
++    if (agent_) {
++      agent_->SetBounds(12, preview_height - 38, 114, 26);
++    }
++    dot_->SetBounds(3, preview_height + 20, 8, 8);
++    const int count_width = std::min(95, width() / 3);
++    name_->SetBounds(22, preview_height + 12,
++                     std::max(0, width() - count_width - 30), 24);
++    count_->SetBounds(width() - count_width, preview_height + 12,
++                      count_width, 24);
++    detail_->SetBounds(22, preview_height + 38,
++                       std::max(0, width() - 24), 22);
++    LayoutSuperclass<views::Button>(this);
++  }
++
++  const bool selected_;
++  const bool agent_active_;
++  bool copy_pending_ = false;
++  bool captured_native_preview_ = false;
++  base::ScopedClosureRunner surface_capture_;
++  raw_ptr<views::Label> agent_ = nullptr;
++  raw_ptr<views::View> preview_ = nullptr;
++  raw_ptr<views::ImageView> image_ = nullptr;
++  raw_ptr<views::Label> empty_ = nullptr;
++  raw_ptr<views::View> dot_ = nullptr;
++  raw_ptr<views::Label> name_ = nullptr;
++  raw_ptr<views::Label> count_ = nullptr;
++  raw_ptr<views::Label> detail_ = nullptr;
++  scoped_refptr<ThumbnailImage> thumbnail_;
++  std::unique_ptr<ThumbnailImage::Subscription> subscription_;
++  base::WeakPtrFactory<InstanceCard> weak_factory_{this};
++};
++
++BEGIN_METADATA(InstanceCard)
++END_METADATA
++
++// No placeholder action is exposed: this tile exists only when the manager has
++// provided a real creation callback.
++class CreateCard : public views::Button {
++ public:
++  METADATA_HEADER(CreateCard, views::Button)
++ public:
++  explicit CreateCard(PressedCallback callback)
++      : views::Button(std::move(callback)) {
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    GetViewAccessibility().SetName(u"新建实例");
++    SetBackground(views::CreateRoundedRectBackground(kSurface, 10));
++    SetBorder(views::CreateRoundedRectBorder(1, 10, kRule));
++    icon_ = AddChildView(std::make_unique<views::ImageView>(
++        ui::ImageModel::FromVectorIcon(kAddIcon, kMuted, 40)));
++    label_ = AddLabel(this, u"新建实例", kMuted);
++    label_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++  }
++ private:
++  void Layout(PassKey) override {
++    const int preview_height = std::max(80, width() * 9 / 16);
++    icon_->SetBounds(width() / 2 - 20, preview_height / 2 - 34, 40, 40);
++    label_->SetBounds(16, preview_height / 2 + 15,
++                      std::max(0, width() - 32), 24);
++    LayoutSuperclass<views::Button>(this);
++  }
++  raw_ptr<views::ImageView> icon_ = nullptr;
++  raw_ptr<views::Label> label_ = nullptr;
++};
++
++BEGIN_METADATA(CreateCard)
++END_METADATA
++
++class Grid : public views::View {
++ public:
++  METADATA_HEADER(Grid, views::View)
++ public:
++  Grid() = default;
++  ~Grid() override = default;
++ private:
++  int Columns(int available_width) const {
++    return available_width >= 1040 ? 3 : available_width >= 640 ? 2 : 1;
++  }
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    const int available_width = available_size.width().value_or(1200);
++    const int columns = Columns(available_width);
++    const int card_width = std::max(1, (available_width - (columns - 1) * 28) /
++                                           columns);
++    const int card_height = card_width * 9 / 16 + 72;
++    const int rows = (static_cast<int>(children().size()) + columns - 1) /
++                     columns;
++    return gfx::Size(available_width,
++                     rows ? rows * card_height + (rows - 1) * 28 : 0);
++  }
++  void Layout(PassKey) override {
++    const int columns = Columns(width());
++    const int card_width = std::max(1, (width() - (columns - 1) * 28) / columns);
++    const int card_height = card_width * 9 / 16 + 72;
++    int index = 0;
++    for (const auto& child : children()) {
++      child->SetBounds((index % columns) * (card_width + 28),
++                       (index / columns) * (card_height + 28),
++                       card_width, card_height);
++      ++index;
++    }
++    LayoutSuperclass<views::View>(this);
++  }
++};
++
++BEGIN_METADATA(Grid)
++END_METADATA
++
++class Overview : public views::AccessiblePaneView,
++                 public views::ViewObserver,
++                 public views::TextfieldController,
++                 public BrowserCollectionObserver,
++                 public TabStripModelObserver {
++ public:
++  METADATA_HEADER(Overview, views::AccessiblePaneView)
++ public:
++  explicit Overview(BrowserView* browser_view,
++                    CreateInstanceCallback create_instance)
++      : browser_view_(browser_view), create_instance_(std::move(create_instance)) {
++    SetBackground(views::CreateSolidBackground(kSurface));
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(true);
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
++    GetViewAccessibility().SetName(u"空间总览");
++    GetViewAccessibility().SetIsModal(true);
++
++    title_ = AddLabel(this, u"空间总览", kText, true);
++    title_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    rule_ = AddChildView(std::make_unique<views::View>());
++    rule_->SetBackground(views::CreateSolidBackground(kRule));
++    return_ = AddChildView(views::CreateVectorImageButtonWithNativeTheme(
++        base::BindRepeating(&Overview::QueueClose, weak_factory_.GetWeakPtr()),
++        kTabSearchToolbarIcon, 20));
++    return_->SetTooltipText(u"返回浏览（Esc）");
++    return_->SetVisible(CanReturnToBrowser());
++
++    filter_scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    filter_scroll_->SetBackgroundColor(kSurface);
++    filter_scroll_->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kHiddenButEnabled);
++    filter_scroll_->SetVerticalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    filter_scroll_->SetTreatAllScrollEventsAsHorizontal(true);
++    auto filters = std::make_unique<views::BoxLayoutView>();
++    filters->SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++    filters->SetBetweenChildSpacing(10);
++    filters_ = filter_scroll_->SetContents(std::move(filters));
++
++    search_ = AddChildView(std::make_unique<views::Textfield>());
++    search_->set_controller(this);
++    search_->SetPlaceholderText(u"搜索实例或 IP");
++    search_->GetViewAccessibility().SetName(u"搜索实例或 IP");
++    search_->SetBackgroundColor(kSurface);
++    search_->SetTextColor(kText);
++    search_->SetBorder(views::CreateRoundedRectBorder(1, 18, kRule));
++    search_->SetBackground(views::CreateRoundedRectBackground(kSurface, 18));
++    empty_ = AddLabel(this, u"没有匹配的实例", kMuted);
++    empty_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    scroll_->SetBackgroundColor(kSurface);
++    scroll_->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    scroll_->SetVerticalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kEnabled);
++    footer_ = AddLabel(this, CanReturnToBrowser() ? u"Esc 返回浏览"
++                                                 : u"选择实例开始浏览", kMuted);
++    footer_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++
++    view_observation_.Observe(browser_view);
++    browser_observation_.Observe(GlobalBrowserCollection::GetInstance());
++    Rebuild();
++  }
++  ~Overview() override {
++    TabStripModelObserver::StopObservingAll(this);
++    tab_models_.clear();
++    OpenOverviews().erase(browser_view_);
++  }
++
++  base::WeakPtr<Overview> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
++
++  void QueueClose() {
++    if (!CanReturnToBrowser()) return;
++    QueueAction(std::string(), base::RepeatingClosure());
++  }
++  void RefreshMetadata() { ScheduleRebuild(); }
++
++  void OnViewBoundsChanged(views::View* observed_view) override {
++    if (observed_view == browser_view_) {
++      SetBoundsRect(observed_view->GetLocalBounds());
++    }
++  }
++  void OnViewIsDeleting(views::View* observed_view) override {
++    view_observation_.Reset();
++  }
++  void OnBrowserCreated(BrowserWindowInterface*) override { ScheduleRebuild(); }
++  void OnBrowserClosed(BrowserWindowInterface*) override { ScheduleRebuild(); }
++  void OnTabStripModelChanged(TabStripModel*, const TabStripModelChange&,
++                              const TabStripSelectionChange&) override {
++    ScheduleRebuild();
++  }
++  void OnTabStripModelDestroyed(TabStripModel* model) override {
++    tab_models_.erase(model);
++    ScheduleRebuild();
++  }
++  void ContentsChanged(views::Textfield*,
++                       const std::u16string& new_contents) override {
++    search_text_ = base::ToLowerASCII(base::UTF16ToUTF8(new_contents));
++    ScheduleRebuild();
++  }
++  bool AcceleratorPressed(const ui::Accelerator& accelerator) override {
++    if (accelerator.key_code() == ui::VKEY_ESCAPE) {
++      QueueClose();
++      return true;
++    }
++    return views::AccessiblePaneView::AcceleratorPressed(accelerator);
++  }
++
++ private:
++  bool CanReturnToBrowser() const {
++    return content::panda::GetSpaceConfig(
++        browser_view_->browser()->profile()->GetPath()).enabled;
++  }
++  views::View* GetDefaultFocusableChild() override { return search_; }
++  void AddedToWidget() override {
++    views::AccessiblePaneView::AddedToWidget();
++    focus_tracker_ = std::make_unique<views::ExternalFocusTracker>(
++        this, GetFocusManager());
++  }
++  void RemovedFromWidget() override {
++    focus_tracker_.reset();
++    views::AccessiblePaneView::RemovedFromWidget();
++  }
++  void ScheduleRebuild() {
++    if (closing_ || rebuild_pending_) {
++      return;
++    }
++    rebuild_pending_ = true;
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&Overview::Rebuild,
++                                 weak_factory_.GetWeakPtr()));
++  }
++  void Filter(const std::string& template_id) {
++    selected_template_ = template_id;
++    ScheduleRebuild();
++  }
++  void Select(const std::string& instance_id) {
++    QueueAction(instance_id, base::RepeatingClosure());
++  }
++  void Create() {
++    // Empty means the all-template view: the manager must ask for a template.
++    // Never silently inherit the current Browser's template after filtering.
++    QueueAction(std::string(), base::BindRepeating(
++        [](CreateInstanceCallback callback, const std::string& template_id) {
++          callback.Run(template_id);
++        }, create_instance_, selected_template_));
++  }
++
++  void QueueAction(std::string instance_id,
++                   base::RepeatingClosure create_instance) {
++    if (closing_) {
++      return;
++    }
++    closing_ = true;
++    // Never destroy a Button/card/subscription from its own input or thumbnail
++    // callback stack. All activation and manager callbacks happen after removal.
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<Overview> overview, std::string instance_id,
++               base::RepeatingClosure create_instance) {
++              if (!overview) {
++                return;
++              }
++              auto browser_view = overview->browser_view_->GetAsWeakPtr();
++              const bool keep_home_overview = !overview->CanReturnToBrowser();
++              if (!keep_home_overview && instance_id.empty() &&
++                  create_instance.is_null() && overview->focus_tracker_) {
++                overview->focus_tracker_->FocusLastFocusedExternalView();
++              }
++              if (keep_home_overview) {
++                // Default is a background host, never an unproxied browsing
++                // fallback. Keep its overview covering the native page even
++                // while another instance or the management UI is activated.
++                overview->closing_ = false;
++              } else {
++                overview->focus_tracker_.reset();
++                overview->SetVisible(false);
++                auto* parent = overview->parent();
++                if (parent) {
++                  auto removed = parent->RemoveChildViewT(overview.get());
++                  removed.reset();
++                }
++              }
++              if (!create_instance.is_null()) {
++                create_instance.Run();
++                return;
++              }
++              if (!instance_id.empty()) {
++                GlobalBrowserCollection::GetInstance()->ForEach(
++                    [&](BrowserWindowInterface* browser) {
++                      const auto& config = content::panda::GetSpaceConfig(
++                          browser->GetProfile()->GetPath());
++                      if (config.enabled && config.instance_id == instance_id &&
++                          (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
++                           browser->GetType() == BrowserWindowInterface::TYPE_POPUP)) {
++                        browser->GetWindow()->Activate();
++                        return false;
++                      }
++                      return true;
++                    }, BrowserCollection::Order::kActivation);
++              } else if (browser_view) {
++                browser_view->RestoreFocus();
++              }
++            }, weak_factory_.GetWeakPtr(), std::move(instance_id),
++            std::move(create_instance)));
++  }
++
++  void AddFilter(const std::string& id, const std::u16string& text) {
++    const bool selected = id == selected_template_;
++    auto* button = filters_->AddChildView(std::make_unique<views::LabelButton>(
++        base::BindRepeating(&Overview::Filter, weak_factory_.GetWeakPtr(), id),
++        text));
++    button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 14)));
++    button->SetElideBehavior(gfx::NO_ELIDE);
++    button->SetTextSubpixelRenderingEnabled(false);
++    const int preferred_width = std::max(
++        96, button->GetPreferredSize().width());
++    button->SetMinSize(gfx::Size(preferred_width, 36));
++    button->SetPreferredSize(gfx::Size(preferred_width, 36));
++    button->SetBackground(views::CreateRoundedRectBackground(
++        selected ? SkColorSetRGB(34, 39, 49) : SK_ColorTRANSPARENT, 18));
++    for (auto state : {views::Button::STATE_NORMAL, views::Button::STATE_HOVERED,
++                       views::Button::STATE_PRESSED, views::Button::STATE_DISABLED}) {
++      button->SetTextColor(state, selected ? SK_ColorWHITE : kMuted);
++    }
++  }
++
++  void Rebuild() {
++    rebuild_pending_ = false;
++    if (closing_) {
++      return;
++    }
++    TabStripModelObserver::StopObservingAll(this);
++    tab_models_.clear();
++    std::vector<Instance> instances;
++    std::vector<std::pair<std::string, std::string>> templates;
++    std::map<std::string, size_t> instance_indexes;
++    std::map<std::string, int> template_counts;
++    std::map<std::string, SkColor> template_colors;
++    constexpr SkColor colors[] = {kBlue, SkColorSetRGB(25, 181, 107),
++                                  SkColorSetRGB(222, 156, 35),
++                                  SkColorSetRGB(139, 102, 206)};
++    GlobalBrowserCollection::GetInstance()->ForEach(
++        [&](BrowserWindowInterface* browser) {
++          const auto& config = content::panda::GetSpaceConfig(
++              browser->GetProfile()->GetPath());
++          if (!config.enabled ||
++              (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL &&
++               browser->GetType() != BrowserWindowInterface::TYPE_POPUP)) {
++            return true;
++          }
++          auto* model = browser->GetTabStripModel();
++          if (!model) {
++            return true;
++          }
++          if (tab_models_.insert(model).second) {
++            model->AddObserver(this);
++          }
++          auto it = instance_indexes.find(config.instance_id);
++          if (it != instance_indexes.end()) {
++            instances[it->second].tab_count += model->count();
++            return true;
++          }
++          if (!template_counts.contains(config.template_id)) {
++            template_colors[config.template_id] =
++                colors[templates.size() % std::size(colors)];
++            templates.emplace_back(config.template_id, config.template_name);
++          }
++          ++template_counts[config.template_id];
++          instance_indexes.emplace(config.instance_id, instances.size());
++          Instance instance;
++          instance.id = config.instance_id;
++          instance.template_id = config.template_id;
++          instance.template_name = config.template_name.empty()
++                                       ? "工作空间" : config.template_name;
++          instance.name = config.name.empty() ? "未命名实例" : config.name;
++          instance.exit_ip = config.exit_ip;
++          instance.tab_count = model->count();
++          instance.agent_active = content::panda::ActiveAgentInstances().contains(
++              config.instance_id);
++          instance.color = template_colors[config.template_id];
++          if (auto* contents = model->GetActiveWebContents()) {
++            instance.contents = contents->GetWeakPtr();
++          }
++          instances.push_back(std::move(instance));
++          return true;
++        }, BrowserCollection::Order::kCreation);
++
++    if (!selected_template_.empty() &&
++        !template_counts.contains(selected_template_)) {
++      selected_template_.clear();
++    }
++    filters_->RemoveAllChildViews();
++    AddFilter(std::string(), u"全部模板");
++    for (const auto& [id, name] : templates) {
++      AddFilter(id, base::UTF8ToUTF16(
++          (name.empty() ? "工作空间" : name) + "  " +
++          base::NumberToString(template_counts[id])));
++    }
++    const auto& current = content::panda::GetSpaceConfig(
++        browser_view_->browser()->profile()->GetPath());
++    auto grid = std::make_unique<Grid>();
++    int visible_instances = 0;
++    for (const auto& instance : instances) {
++      if (!selected_template_.empty() &&
++          instance.template_id != selected_template_) {
++        continue;
++      }
++      const auto searchable = base::ToLowerASCII(
++          instance.name + " " + instance.template_name + " " + instance.exit_ip);
++      if (!search_text_.empty() && searchable.find(search_text_) == std::string::npos) {
++        continue;
++      }
++      grid->AddChildView(std::make_unique<InstanceCard>(
++          base::BindRepeating(&Overview::Select, weak_factory_.GetWeakPtr(),
++                              instance.id), instance,
++          instance.id == current.instance_id));
++      ++visible_instances;
++    }
++    if (!create_instance_.is_null() && search_text_.empty()) {
++      grid->AddChildView(std::make_unique<CreateCard>(
++          base::BindRepeating(&Overview::Create, weak_factory_.GetWeakPtr())));
++    }
++    empty_->SetVisible(visible_instances == 0 &&
++                       (create_instance_.is_null() || !search_text_.empty()));
++    scroll_->SetContents(std::move(grid));
++    filters_->InvalidateLayout();
++    InvalidateLayout();
++  }
++
++  void Layout(PassKey) override {
++    const int margin = width() >= 900 ? 44 : 24;
++    title_->SetBounds(width() / 2 - 160, 0, 320, 52);
++    return_->SetBounds(std::max(0, width() - 52), 10, 32, 32);
++    rule_->SetBounds(0, 52, width(), 1);
++    const bool compact = width() < 700;
++    const int search_width = compact ? width() - 2 * margin : 280;
++    const int filter_width = compact ? width() - 2 * margin
++                                    : width() - 2 * margin - search_width - 24;
++    filter_scroll_->SetBounds(margin, 82, std::max(0, filter_width), 38);
++    search_->SetBounds(compact ? margin : width() - margin - search_width,
++                       compact ? 134 : 82, std::max(0, search_width), 36);
++    const int grid_y = compact ? 200 : 158;
++    scroll_->SetBounds(margin, grid_y, std::max(0, width() - 2 * margin),
++                        std::max(0, height() - grid_y - 74));
++    empty_->SetBounds(margin, grid_y + 68,
++                       std::max(0, width() - 2 * margin), 24);
++    footer_->SetBounds(width() / 2 - 110, std::max(0, height() - 48), 220, 28);
++    LayoutSuperclass<views::AccessiblePaneView>(this);
++  }
++
++  const raw_ptr<BrowserView> browser_view_;
++  const CreateInstanceCallback create_instance_;
++  raw_ptr<views::Label> title_ = nullptr;
++  raw_ptr<views::View> rule_ = nullptr;
++  raw_ptr<views::ImageButton> return_ = nullptr;
++  raw_ptr<views::ScrollView> filter_scroll_ = nullptr;
++  raw_ptr<views::BoxLayoutView> filters_ = nullptr;
++  raw_ptr<views::Textfield> search_ = nullptr;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
++  raw_ptr<views::Label> empty_ = nullptr;
++  raw_ptr<views::Label> footer_ = nullptr;
++  std::string selected_template_;
++  std::string search_text_;
++  bool closing_ = false;
++  bool rebuild_pending_ = false;
++  std::unique_ptr<views::ExternalFocusTracker> focus_tracker_;
++  base::ScopedObservation<views::View, views::ViewObserver>
++      view_observation_{this};
++  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
++      browser_observation_{this};
++  std::set<TabStripModel*> tab_models_;
++  base::WeakPtrFactory<Overview> weak_factory_{this};
++};
++
++BEGIN_METADATA(Overview)
++END_METADATA
++
++}  // namespace panda_space_overview
++
++inline bool PandaSpaceOverviewVisible(BrowserView* browser_view) {
++  auto& open = panda_space_overview::OpenOverviews();
++  auto it = open.find(browser_view);
++  return it != open.end() && it->second && it->second->GetVisible();
++}
++
++inline void PandaRefreshSpaceOverview(BrowserView* browser_view) {
++  auto& open = panda_space_overview::OpenOverviews();
++  auto it = open.find(browser_view);
++  if (it != open.end() && it->second) {
++    it->second->RefreshMetadata();
++  }
++}
++
++inline void PandaToggleSpaceOverview(
++    BrowserView* browser_view,
++    panda_space_overview::CreateInstanceCallback create_instance = {}) {
++  auto& open = panda_space_overview::OpenOverviews();
++  auto it = open.find(browser_view);
++  if (it != open.end() && it->second) {
++    it->second->QueueClose();
++    return;
++  }
++  auto overview = std::make_unique<panda_space_overview::Overview>(
++      browser_view, std::move(create_instance));
++  auto* view = overview.get();
++  open[browser_view] = view->GetWeakPtr();
++  browser_view->AddChildView(std::move(overview));
++  view->SetBoundsRect(browser_view->GetLocalBounds());
++  browser_view->ReorderChildView(view, browser_view->children().size() - 1);
++  view->SetPaneFocusAndFocusDefault();
++}
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_OVERVIEW_H_
+diff --git a/chrome/browser/ui/views/frame/panda_space_ui.h b/chrome/browser/ui/views/frame/panda_space_ui.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_ui.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_UI_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_UI_H_
++
++#include <string>
++#include "base/functional/callback.h"
++#include "base/values.h"
++
++class BrowserWindowInterface;
++
++// Metadata-only UI/lifecycle bridge. Page rendering and native input never
++// travel through this interface or the local manager's control socket.
++using PandaSpaceActionHandler =
++    base::RepeatingCallback<void(std::string, base::DictValue)>;
++void PandaSetSpaceActionHandler(PandaSpaceActionHandler handler);
++void PandaShowSpaceOverview(BrowserWindowInterface* browser);
++bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser);
++void PandaRefreshSpaceIdentity(BrowserWindowInterface* browser);
++void PandaSetSpaceAgentState(BrowserWindowInterface* browser, bool active,
++                            const std::string& action, int x, int y);
++
++#endif
+diff --git a/chrome/browser/ui/views/tabs/tab_style_views.cc b/chrome/browser/ui/views/tabs/tab_style_views.cc
+--- a/chrome/browser/ui/views/tabs/tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/tab_style_views.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/tabs/tab_style_views.h"
++#include "base/command_line.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -220,7 +221,26 @@
+                                    tab_style()->GetSeparatorSize().width()) *
+                                   scale;
+ 
+-  // Selected, hover, and inactive tab fills are a detached squarcle tab.
++  // The native Space switch also covers transient tab controllers and the
++  // background host, before a Browser/Profile mapping is available. The pill
++  // radius is half its actual height, not Chromium's small top-corner radius.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      path_type != TabStyle::PathType::kHitTest) {
++    gfx::RectF capsule = aligned_bounds;
++    capsule.Inset(gfx::InsetsF::TLBR(3 * scale, 4 * scale,
++                                    4 * scale, 4 * scale));
++    const float radius = std::max(0.0f, capsule.height() / 2);
++    SkPathBuilder path;
++    path.addRRect(SkRRect::MakeRectXY(gfx::RectFToSkRect(capsule), radius, radius));
++    gfx::PointF origin(tab()->origin());
++    origin.Scale(scale);
++    path.offset(-origin.x(), -origin.y());
++    if (flags.render_units == TabStyle::RenderUnits::kDips && scale != 1.0f)
++      path.transform(SkMatrix::Scale(1.0f / scale, 1.0f / scale));
++    return path.detach();
++  }
++
++  // Keep Chromium's native hit testing, drag, close and non-Space tab shapes.
+   if ((path_type == TabStyle::PathType::kFill &&
+        state != TabStyle::TabSelectionState::kActive) ||
+       path_type == TabStyle::PathType::kHighlight ||
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_controls.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -477,6 +478,10 @@
+             0, GetLayoutConstant(LayoutConstant::kToolbarDividerSpacing)));
+   }
+ 
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    AddChildView(std::make_unique<panda_space_controls::Control>(browser_view_));
++  }
++
+   if (extensions_container) {
+     extensions_container_ = AddChildView(std::move(extensions_container));
+     extensions_toolbar_coordinator_ =
+@@ -570,7 +575,8 @@
+   }
+ 
+   avatar_ = AddChildView(std::make_unique<AvatarToolbarButton>(browser_view_));
+-  bool show_avatar_toolbar_button = true;
++  bool show_avatar_toolbar_button =
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space");
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   // ChromeOS only badges Incognito, Guest, and captive portal signin icons in
+@@ -597,6 +603,10 @@
+   else if (sab_value == "never")
+     show_avatar_toolbar_button = false;
+ 
++  // Native Space owns its instance switcher; Chromium profile avatars must not
++  // reappear when the platform or show-avatar-button policy above is applied.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space"))
++    show_avatar_toolbar_button = false;
+   avatar_->SetVisible(show_avatar_toolbar_button);
+ 
+ #if BUILDFLAG(ENABLE_WEBUI_TAB_STRIP)
+diff --git a/content/browser/client_hints/client_hints.cc b/content/browser/client_hints/client_hints.cc
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "content/public/browser/panda_space_config.h"
+ #include "content/browser/client_hints/client_hints.h"
+ 
+ #include <algorithm>
+@@ -711,6 +712,11 @@
+       ua_metadata = delegate->GetUserAgentMetadata();
+ 
+     UpdateUserAgentMetadataFingerprint(&ua_metadata.value());
++    if (ftn_for_web_contents_override) {
++      content::panda::ApplyUserAgentMetadata(content::panda::GetSpaceConfig(
++          ftn_for_web_contents_override->current_frame_host()->GetBrowserContext()->GetPath()),
++          &ua_metadata.value());
++    }
+ 
+     // The `Sec-CH-UA` client hint is attached to all outgoing requests. This is
+     // (intentionally) different than other client hints.
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "content/public/browser/panda_space_config.h"
+ #include "content/browser/renderer_host/navigation_request.h"
+ 
+ #include <algorithm>
+@@ -10595,6 +10596,13 @@
+ }
+ 
+ std::string NavigationRequest::GetUserAgentOverride() {
++  if (!is_overriding_user_agent()) {
++    const auto& config = content::panda::GetSpaceConfig(
++        frame_tree_node_->navigator().controller().GetBrowserContext()->GetPath());
++    if (config.enabled) {
++      if (const auto* ua = config.switches.FindString("user-agent")) return *ua;
++    }
++  }
+   return is_overriding_user_agent()
+              ? frame_tree_node_->navigator()
+                    .GetDelegate()
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -5,6 +5,7 @@
+ // Represents the browser side of the browser <--> renderer communication
+ // channel. There will be one RenderProcessHost per renderer process.
+ 
++#include "content/public/browser/panda_space_config.h"
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ 
+ #include <algorithm>
+@@ -1906,9 +1907,14 @@
+   uint64_t trace_id = base::Token::CreateRandom().high();
+   TRACE_EVENT("navigation", "RenderProcessHostImpl::Init",
+               perfetto::Flow::Global(trace_id));
++  const auto& panda_config = content::panda::GetSpaceConfig(browser_context_->GetPath());
++  const auto* panda_ua = panda_config.enabled
++      ? panda_config.switches.FindString("user-agent") : nullptr;
++  auto panda_metadata = GetContentClient()->browser()->GetUserAgentMetadata();
++  content::panda::ApplyUserAgentMetadata(panda_config, &panda_metadata);
+   GetRendererInterface()->InitializeRenderer(
+-      GetContentClient()->browser()->GetUserAgent(),
+-      GetContentClient()->browser()->GetUserAgentMetadata(),
++      panda_ua ? *panda_ua : GetContentClient()->browser()->GetUserAgent(),
++      panda_metadata,
+       storage_partition_impl_->cors_exempt_header_list(),
+       GetContentClient()->browser()->GetOriginTrialsSettings(),
+       GetContentClient()->browser()->GetCpuPerformanceTier(), trace_id);
+@@ -3961,6 +3967,7 @@
+ 
+   CopyFeatureSwitch(browser_cmd, renderer_cmd, switches::kEnableBlinkFeatures);
+   CopyFeatureSwitch(browser_cmd, renderer_cmd, switches::kDisableBlinkFeatures);
++  content::panda::ApplyRendererConfig(browser_context_->GetPath(), renderer_cmd);
+ 
+ #if BUILDFLAG(IS_WIN)
+   if (media::IsMediaFoundationD3D11VideoCaptureEnabled()) {
+diff --git a/content/public/browser/panda_space_config.h b/content/public/browser/panda_space_config.h
+new file mode 100644
+--- /dev/null
++++ b/content/public/browser/panda_space_config.h
+@@ -0,0 +1,127 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CONTENT_PUBLIC_BROWSER_PANDA_SPACE_CONFIG_H_
++#define CONTENT_PUBLIC_BROWSER_PANDA_SPACE_CONFIG_H_
++
++#include <map>
++#include <set>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/values.h"
++#include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++
++namespace content::panda {
++
++// A managed Profile is immutable while running. Each renderer and NetworkContext
++// obtains its own Profile's configuration, never another instance's launch flags.
++// This opt-in native-host experiment does not affect ordinary Chromium launches.
++struct SpaceConfig {
++  bool enabled = false;
++  int debug_port = 0;
++  std::string template_id;
++  std::string template_name;
++  std::string instance_id;
++  std::string name;
++  std::string exit_ip;
++  std::string proxy_server;
++  std::string proxy_bypass_list;
++  base::DictValue switches;
++};
++
++inline auto& ActiveAgentInstances() {
++  static base::NoDestructor<std::set<std::string>> active;
++  return *active;
++}
++
++inline auto& SpaceConfigs() {
++  static base::NoDestructor<std::map<base::FilePath, SpaceConfig>> configs;
++  return *configs;
++}
++
++inline void InitializeSpaceConfig(const base::FilePath& profile_path,
++                                  const std::string& json) {
++  SpaceConfig config;
++  auto root = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (root) {
++    auto string = [&](const char* key) {
++      const auto* value = root->FindString(key);
++      return value ? *value : std::string();
++    };
++    config.debug_port = root->FindInt("debugPort").value_or(0);
++    config.template_id = string("templateId");
++    config.template_name = string("templateName");
++    config.instance_id = string("instanceId");
++    config.name = string("name");
++    config.exit_ip = string("exitIp");
++    config.proxy_server = string("proxyServer");
++    config.proxy_bypass_list = string("proxyBypassList");
++    if (const auto* switches = root->FindDict("switches"))
++      config.switches = switches->Clone();
++    config.enabled = !config.template_id.empty() && !config.instance_id.empty();
++  }
++  SpaceConfigs().insert_or_assign(profile_path, std::move(config));
++}
++
++inline const SpaceConfig& GetSpaceConfig(const base::FilePath& profile_path) {
++  static base::NoDestructor<SpaceConfig> disabled;
++  const auto it = SpaceConfigs().find(profile_path);
++  return it == SpaceConfigs().end() ? *disabled : it->second;
++}
++
++inline bool IsEnvironmentSwitch(const std::string& key) {
++  return key.starts_with("fingerprint") || key == "disable-spoofing" ||
++         key == "user-agent" || key == "lang" || key == "accept-lang" ||
++         key == "panda-canvas-seed" || key == "panda-webgl-seed" ||
++         key == "panda-audio-seed" || key == "panda-client-rects-seed";
++}
++
++inline void ApplyRendererConfig(const base::FilePath& profile_path,
++                                base::CommandLine* command) {
++  const auto& config = GetSpaceConfig(profile_path);
++  if (!config.enabled) return;
++  const auto inherited = command->GetSwitches();
++  for (const auto& [key, value] : inherited)
++    if (IsEnvironmentSwitch(key)) command->RemoveSwitch(key);
++  for (const auto [key, value] : config.switches)
++    if (IsEnvironmentSwitch(key) && value.is_string())
++      command->AppendSwitchASCII(key, value.GetString());
++}
++
++inline void ApplyUserAgentMetadata(const SpaceConfig& config,
++                                    blink::UserAgentMetadata* metadata) {
++  if (!config.enabled) return;
++  if (const auto* platform = config.switches.FindString("fingerprint-platform")) {
++    metadata->platform = *platform == "windows" ? "Windows" :
++        *platform == "macos" ? "macOS" : "Linux";
++    metadata->architecture = *platform == "macos" ? "arm" : "x86";
++    metadata->bitness = "64";
++    metadata->mobile = false;
++    metadata->model.clear();
++  }
++  if (const auto* version = config.switches.FindString("fingerprint-platform-version"))
++    metadata->platform_version = *version;
++  if (const auto* version = config.switches.FindString("fingerprint-brand-version")) {
++    metadata->full_version = *version;
++    const auto major = version->substr(0, version->find('.'));
++    bool has_chrome = false;
++    for (auto& brand : metadata->brand_version_list) {
++      if (brand.brand == "Chromium" || brand.brand == "Google Chrome")
++        brand.version = major;
++      has_chrome |= brand.brand == "Google Chrome";
++    }
++    for (auto& brand : metadata->brand_full_version_list)
++      if (brand.brand == "Chromium" || brand.brand == "Google Chrome")
++        brand.version = *version;
++    const auto* brand = config.switches.FindString("fingerprint-brand");
++    if (!has_chrome && brand && *brand == "chrome") {
++      metadata->brand_version_list.push_back({"Google Chrome", major});
++      metadata->brand_full_version_list.push_back({"Google Chrome", *version});
++    }
++  }
++}
++
++}  // namespace content::panda
++#endif

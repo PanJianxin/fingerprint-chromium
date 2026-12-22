@@ -1,0 +1,520 @@
+diff --git a/chrome/browser/panda_native_control.h b/chrome/browser/panda_native_control.h
+--- a/chrome/browser/panda_native_control.h
++++ b/chrome/browser/panda_native_control.h
+@@ -2,9 +2,16 @@
+ #ifndef CHROME_BROWSER_PANDA_NATIVE_CONTROL_H_
+ #define CHROME_BROWSER_PANDA_NATIVE_CONTROL_H_
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#include "base/win/scoped_handle.h"
++#else
+ #include <sys/socket.h>
+ #include <unistd.h>
+ #include <errno.h>
++#endif
++#include <atomic>
+ #include <array>
+ #include <map>
+ #include <set>
+@@ -42,15 +49,22 @@
+ 
+ // The inherited private socket carries lifecycle/Agent metadata only. Readers
+ // and writers block exclusively on background sequences, never the UI thread.
++#if BUILDFLAG(IS_WIN)
++using ControlEndpoint = base::win::ScopedHandle;
++#else
++using ControlEndpoint = base::ScopedFD;
++#endif
+ class Channel : public base::RefCountedThreadSafe<Channel> {
+  public:
+-  explicit Channel(int descriptor)
+-      : descriptor_(descriptor), writer_(base::ThreadPool::CreateSequencedTaskRunner(
++  explicit Channel(ControlEndpoint descriptor)
++      : descriptor_(std::move(descriptor)), writer_(base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {
++#if !BUILDFLAG(IS_WIN)
+     int yes = 1;
+     setsockopt(descriptor_.get(), SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+     timeval timeout{2,0};
+     setsockopt(descriptor_.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++#endif
+   }
+   void Start(scoped_refptr<base::SingleThreadTaskRunner> ui,
+              base::RepeatingCallback<void(std::string)> receive,
+@@ -67,16 +81,49 @@
+     writer_->PostTask(FROM_HERE, base::BindOnce(&Channel::Write,
+         base::RetainedRef(this), std::move(*json)));
+   }
+-  void Disconnect() { shutdown(descriptor_.get(), SHUT_RDWR); }
++  void Disconnect() {
++    disconnected_ = true;
++#if BUILDFLAG(IS_WIN)
++    CancelIoEx(descriptor_.get(), nullptr);
++#else
++    shutdown(descriptor_.get(), SHUT_RDWR);
++#endif
++  }
+  private:
+   friend class base::RefCountedThreadSafe<Channel>;
+   ~Channel() = default;
++#if BUILDFLAG(IS_WIN)
++  int Transfer(void* data, DWORD size, bool writing) {
++    base::win::ScopedHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
++    if (!event.is_valid() || disconnected_) return -1;
++    OVERLAPPED operation{};
++    operation.hEvent = event.get();
++    DWORD count = 0;
++    const BOOL complete = writing
++        ? WriteFile(descriptor_.get(), data, size, &count, &operation)
++        : ReadFile(descriptor_.get(), data, size, &count, &operation);
++    if (!complete && GetLastError() != ERROR_IO_PENDING) return -1;
++    if (disconnected_ || (!complete && WaitForSingleObject(event.get(),
++        writing ? 2000 : INFINITE) != WAIT_OBJECT_0)) {
++      CancelIoEx(descriptor_.get(), &operation);
++      GetOverlappedResult(descriptor_.get(), &operation, &count, TRUE);
++      return -1;
++    }
++    return GetOverlappedResult(descriptor_.get(), &operation, &count, TRUE)
++        ? static_cast<int>(count) : -1;
++  }
++#endif
+   void Write(std::string data) {
+     size_t offset = 0;
+     while (offset < data.size()) {
++#if BUILDFLAG(IS_WIN)
++      const auto count = Transfer(data.data()+offset,
++                                  static_cast<DWORD>(data.size()-offset), true);
++#else
+       const auto count = send(descriptor_.get(), data.data()+offset,
+                               data.size()-offset, 0);
+       if (count < 0 && errno == EINTR) continue;
++#endif
+       if (count <= 0) { Disconnect(); return; }
+       offset += count;
+     }
+@@ -87,8 +134,12 @@
+     std::array<char,16384> bytes;
+     std::string pending;
+     while (true) {
++#if BUILDFLAG(IS_WIN)
++      const auto count = Transfer(bytes.data(), static_cast<DWORD>(bytes.size()), false);
++#else
+       const auto count = recv(descriptor_.get(),bytes.data(),bytes.size(),0);
+       if (count < 0 && errno == EINTR) continue;
++#endif
+       if (count <= 0) break;
+       pending.append(bytes.data(),count);
+       size_t newline;
+@@ -102,16 +153,17 @@
+     }
+     ui->PostTask(FROM_HERE,std::move(disconnected));
+   }
+-  base::ScopedFD descriptor_;
++  ControlEndpoint descriptor_;
++  std::atomic<bool> disconnected_{false};
+   scoped_refptr<base::SequencedTaskRunner> writer_;
+ };
+ 
+ class Controller : public BrowserCollectionObserver {
+  public:
+-  explicit Controller(int descriptor)
++  explicit Controller(ControlEndpoint descriptor)
+       : keep_alive_(std::make_unique<ScopedKeepAlive>(
+           KeepAliveOrigin::BROWSER, KeepAliveRestartOption::DISABLED)),
+-        channel_(base::MakeRefCounted<Channel>(descriptor)) {
++        channel_(base::MakeRefCounted<Channel>(std::move(descriptor))) {
+     observation_.Observe(GlobalBrowserCollection::GetInstance());
+     PandaSetSpaceActionHandler(base::BindRepeating(&Controller::Event,
+                                                   weak_.GetWeakPtr()));
+@@ -284,14 +336,14 @@
+     if (auto* browser=FindBrowser(*instance_id)) {
+       const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
+       Reply(std::move(request_id),base::DictValue().Set("instanceId",*instance_id)
+-          .Set("debugPort",config.debug_port).Set("pid",base::GetCurrentProcId()));
++          .Set("debugPort",config.debug_port).Set("pid",static_cast<int>(base::GetCurrentProcId())));
+       return;
+     }
+     if (opening_.contains(*instance_id) || instances_.contains(*instance_id)) {
+       Error(std::move(request_id),"instanceClosing"); return;
+     }
+     auto* manager=g_browser_process->profile_manager();
+-    const base::FilePath path(*profile_path);
++    const base::FilePath path = base::FilePath::FromUTF8Unsafe(*profile_path);
+     if (!manager || path.ReferencesParent() ||
+         path.DirName() != manager->user_data_dir() ||
+         !path.BaseName().AsUTF8Unsafe().starts_with("Panda-")) {
+@@ -377,7 +429,7 @@
+       }
+     }
+     Reply(std::move(request_id),base::DictValue().Set("instanceId",id)
+-        .Set("debugPort",config.debug_port).Set("pid",base::GetCurrentProcId()));
++        .Set("debugPort",config.debug_port).Set("pid",static_cast<int>(base::GetCurrentProcId())));
+   }
+   void RetireIfClosed(std::string id,int attempt) {
+     if (stopping_ || !instances_.contains(id) || retiring_.contains(id)) return;
+@@ -431,11 +483,20 @@
+ inline void Initialize() {
+   const auto* command=base::CommandLine::ForCurrentProcess();
+   if (!command->HasSwitch("panda-native-space")) return;
++#if BUILDFLAG(IS_WIN)
++  const auto pipe = command->GetSwitchValueNative("panda-control-pipe");
++  if (!pipe.starts_with(LR"(\\.\pipe\PandaBrowser-native-)")) return;
++  ControlEndpoint endpoint(CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE,
++      0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
++  if (!endpoint.is_valid()) return;
++#else
+   int fd=0;
+   if (!base::StringToInt(command->GetSwitchValueASCII("panda-control-fd"),&fd) || fd<3)
+     return;
++  ControlEndpoint endpoint(fd);
++#endif
+   static base::NoDestructor<std::unique_ptr<Controller>> controller;
+-  if (!*controller) *controller=std::make_unique<Controller>(fd);
++  if (!*controller) *controller=std::make_unique<Controller>(std::move(endpoint));
+ }
+ }  // namespace panda_native_control
+ #endif
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -3,7 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/chrome_browser_main.h"
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+ #include "chrome/browser/panda_native_control.h"
+ #endif
+ 
+@@ -1622,7 +1622,7 @@
+ 
+ void ChromeBrowserMainParts::PreBrowserStart() {
+   TRACE_EVENT0("startup", "ChromeBrowserMainParts::PreBrowserStart");
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   panda_native_control::Initialize();
+ #endif
+   for (auto& chrome_extra_part : chrome_extra_parts_) {
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -402,6 +402,10 @@
+ #endif  // BUILDFLAG(ENABLE_WEBUI_TAB_STRIP)
+ 
+ using base::UserMetricsAction;
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/ui/views/frame/panda_space_window_display_win.h"
++#endif
++
+ using content::WebContents;
+ using input::NativeWebKeyboardEvent;
+ using web_modal::WebContentsModalDialogHost;
+@@ -1630,6 +1634,12 @@
+ }
+ 
+ void BrowserView::ShowInactive() {
++#if BUILDFLAG(IS_WIN)
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    PandaPresentSpaceBrowserInactive(this);
++    return;
++  }
++#endif
+   if (!browser_widget_->IsVisible()) {
+     browser_widget_->ShowInactive();
+   }
+@@ -1664,6 +1674,12 @@
+ }
+ 
+ void BrowserView::Activate() {
++#if BUILDFLAG(IS_WIN)
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    PandaPresentSpaceBrowserInactive(this);
++    return;
++  }
++#endif
+   if (browser_widget_->IsClosed()) {
+     // Since the activation is asynchronous, it's possible that the browser has
+     // been closed before the activation is ready, in this case, we don't have
+diff --git a/chrome/browser/ui/views/frame/panda_space_window_display.h b/chrome/browser/ui/views/frame/panda_space_window_display.h
+--- a/chrome/browser/ui/views/frame/panda_space_window_display.h
++++ b/chrome/browser/ui/views/frame/panda_space_window_display.h
+@@ -17,6 +17,13 @@
+     gfx::NativeWindow window, gfx::NativeWindow fallback_window);
+ bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser);
+ BrowserWindowInterface* PandaGetSelectedSpaceBrowser();
++#elif BUILDFLAG(IS_WIN)
++class BrowserView;
++bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser);
++BrowserWindowInterface* PandaGetSelectedSpaceBrowser();
++void PandaPresentSpaceBrowserInactive(BrowserView* view);
++bool PandaCanActivateSpaceBrowser(BrowserWindowInterface* browser);
++bool PandaSpaceActivationRequested();
+ #else
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+diff --git a/chrome/browser/ui/views/frame/panda_space_window_display_win.h b/chrome/browser/ui/views/frame/panda_space_window_display_win.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_window_display_win.h
+@@ -0,0 +1,105 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_WINDOW_DISPLAY_WIN_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_WINDOW_DISPLAY_WIN_H_
++
++// Included by browser_view.cc only. Windows has no AppKit window tab group;
++// retain genuine native Browser Widgets, presenting one environment at a time.
++#include "base/no_destructor.h"
++#include "base/auto_reset.h"
++#include "base/scoped_observation.h"
++#include "base/task/single_thread_task_runner.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/frame/panda_space_window_display.h"
++#include "content/public/browser/panda_space_config.h"
++
++namespace panda_space_windows {
++class Display : public BrowserCollectionObserver {
++ public:
++  Display() { observation_.Observe(GlobalBrowserCollection::GetInstance()); }
++  BrowserWindowInterface* selected() const { return selected_; }
++  bool selecting() const { return selecting_; }
++  void PresentInactive(BrowserView* view) {
++    if (!selected_) {
++      view->GetWidget()->ShowInactive();
++      selected_ = view->browser();
++      return;
++    }
++    // Popups in the selected environment may be observed without taking the
++    // user's foreground focus; popups in background environments stay hidden.
++    if (view->browser()->GetProfile() == selected_->GetProfile())
++      view->GetWidget()->ShowInactive();
++  }
++  bool Select(BrowserWindowInterface* browser) {
++    auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++    if (!view || view->GetWidget()->IsClosed()) return false;
++    base::AutoReset<bool> selecting(&selecting_, true);
++    auto* widget = view->GetWidget();
++    auto* old = selected_ ? BrowserView::GetBrowserViewForBrowser(selected_) : nullptr;
++    if (old && old != view && !old->GetWidget()->IsClosed()) {
++      const bool maximized = old->GetWidget()->IsMaximized();
++      widget->SetBounds(old->GetWidget()->GetRestoredBounds());
++      if (maximized) widget->Maximize();
++      else if (widget->IsMaximized() || widget->IsMinimized()) widget->Restore();
++    }
++    selected_ = browser;
++    // Only this explicit user/API selection activates a native window. Regular
++    // Browser::Show/Activate calls (including CDP-created targets) cannot do so.
++    widget->ShowInactive();
++    widget->Activate();
++    GlobalBrowserCollection::GetInstance()->ForEach(
++        [&](BrowserWindowInterface* other) {
++          if (other->GetProfile() != browser->GetProfile() && other->GetWindow())
++            other->GetWindow()->Hide();
++          return true;
++        });
++    return true;
++  }
++  void OnBrowserClosed(BrowserWindowInterface* browser) override {
++    if (selected_ != browser) return;
++    selected_ = nullptr;
++    // Never retain a closing Browser pointer. Re-evaluate live windows only
++    // after the collection has finished removing the closing one.
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce([] {
++          auto& display = Get();
++          if (display.selected_) return;
++          GlobalBrowserCollection::GetInstance()->ForEach(
++              [&](BrowserWindowInterface* candidate) {
++                auto* view = BrowserView::GetBrowserViewForBrowser(candidate);
++                if (view && !view->GetWidget()->IsClosed() &&
++                    candidate->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++                  display.PresentInactive(view);
++                  return false;
++                }
++                return true;
++              }, BrowserCollection::Order::kCreation);
++        }));
++  }
++  static Display& Get() { static base::NoDestructor<Display> value; return *value; }
++ private:
++  bool selecting_ = false;
++  raw_ptr<BrowserWindowInterface> selected_ = nullptr;
++  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
++      observation_{this};
++};
++}  // namespace panda_space_windows
++
++bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser) {
++  return panda_space_windows::Display::Get().Select(browser);
++}
++BrowserWindowInterface* PandaGetSelectedSpaceBrowser() {
++  return panda_space_windows::Display::Get().selected();
++}
++bool PandaCanActivateSpaceBrowser(BrowserWindowInterface* browser) {
++  auto* selected = panda_space_windows::Display::Get().selected();
++  return selected && browser && selected->GetProfile() == browser->GetProfile();
++}
++bool PandaSpaceActivationRequested() {
++  return panda_space_windows::Display::Get().selecting();
++}
++void PandaPresentSpaceBrowserInactive(BrowserView* view) {
++  panda_space_windows::Display::Get().PresentInactive(view);
++}
++#endif
+diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h
+@@ -61,6 +61,8 @@
+             const gfx::Rect& restore_bounds) override;
+   std::string GetWorkspace() const override;
+   int GetInitialShowState() const override;
++  void Activate() override;
++  bool CanActivate() const override;
+   bool GetClientAreaInsets(gfx::Insets* insets,
+                            int frame_thickness) const override;
+   bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override;
+diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h"
++#include "base/command_line.h"
++#include "chrome/browser/ui/views/frame/panda_space_window_display.h"
+ 
+ #include <windows.h>
+ 
+@@ -325,11 +327,30 @@
+ }
+ 
+ int BrowserDesktopWindowTreeHostWin::GetInitialShowState() const {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space"))
++    return SW_SHOWNOACTIVATE;
+   STARTUPINFO si = {0};
+   si.cb = sizeof(si);
+   si.dwFlags = STARTF_USESHOWWINDOW;
+   GetStartupInfo(&si);
+   return si.wShowWindow;
++}
++
++// Renderer focus and window.open can activate Aura directly, bypassing
++// BrowserView::Activate. Only an explicit Space selection may order a window.
++void BrowserDesktopWindowTreeHostWin::Activate() {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      !PandaSpaceActivationRequested())
++    return;
++  DesktopWindowTreeHostWin::Activate();
++}
++
++bool BrowserDesktopWindowTreeHostWin::CanActivate() const {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      !PandaSpaceActivationRequested() &&
++      (!browser_view_ || !PandaCanActivateSpaceBrowser(browser_view_->browser())))
++    return false;
++  return DesktopWindowTreeHostWin::CanActivate();
+ }
+ 
+ bool BrowserDesktopWindowTreeHostWin::GetClientAreaInsets(
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+--- a/chrome/browser/ui/views/frame/panda_space_overview.h
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -190,6 +190,22 @@
+   }
+ 
+  private:
++  void DrawPreviewText(gfx::Canvas* canvas, const std::u16string& text,
++                       SkColor color, const gfx::Rect& bounds) {
++    canvas->Save();
++    canvas->ClipRect(bounds);
++#if BUILDFLAG(IS_WIN)
++    canvas->Scale(.5f, .5f);
++    const gfx::Rect scaled(bounds.x()*2, bounds.y()*2,
++                           bounds.width()*2, bounds.height()*2);
++    canvas->DrawStringRectWithFlags(text, OverviewFont(10), color, scaled,
++        gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++#else
++    canvas->DrawStringRectWithFlags(text, OverviewFont(5), color, bounds,
++        gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++#endif
++    canvas->Restore();
++  }
+   void OnPaint(gfx::Canvas* canvas) override {
+     canvas->Save();
+     // Round only the top corners; the page image directly joins the address
+@@ -205,10 +221,8 @@
+     const int tab_width = std::min(124, std::max(28, width() / 3));
+     flags.setColor(SK_ColorWHITE);
+     canvas->DrawRoundRect(gfx::RectF(22, 1, tab_width, 6.5f), 2, flags);
+-    canvas->DrawStringRectWithFlags(
+-        title_, OverviewFont(5), SkColorSetRGB(87, 94, 106),
+-        gfx::Rect(27, 0, tab_width - 14, 8),
+-        gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    DrawPreviewText(canvas, title_, SkColorSetRGB(87, 94, 106),
++                    gfx::Rect(27, 0, tab_width - 14, 8));
+     const SkColor icon = SkColorSetRGB(159, 167, 179);
+     canvas->DrawLine(gfx::PointF(7, 9), gfx::PointF(5, 11), icon);
+     canvas->DrawLine(gfx::PointF(5, 11), gfx::PointF(7, 13), icon);
+@@ -222,10 +236,9 @@
+     flags.setColor(SkColorSetRGB(235, 238, 242));
+     canvas->DrawRoundRect(gfx::RectF(29, 8, std::max(0, width() - 42), 5), 2,
+                           flags);
+-    canvas->DrawStringRectWithFlags(
+-        base::UTF8ToUTF16(host_), OverviewFont(5), SkColorSetRGB(100, 107, 119),
+-        gfx::Rect(34, 7, std::max(0, width() - 53), 7),
+-        gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    DrawPreviewText(canvas, base::UTF8ToUTF16(host_),
++        SkColorSetRGB(100, 107, 119),
++        gfx::Rect(34, 7, std::max(0, width() - 53), 7));
+     canvas->Restore();
+   }
+   std::u16string title_;
+@@ -364,7 +377,11 @@
+     gfx::Rect keys(15, 12, 42, 24);
+     canvas->DrawRoundRect(gfx::RectF(keys), 6, flags);
+     canvas->DrawStringRectWithFlags(
++#if BUILDFLAG(IS_WIN)
++        u"Alt+S", OverviewFont(10), kText, keys,
++#else
+         u"⌥ S", OverviewFont(13), kText, keys,
++#endif
+         gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
+     canvas->DrawStringRectWithFlags(
+         can_return_ ? u"切换实例 · Esc 返回浏览" : u"切换实例 · 选择后开始浏览",
+@@ -911,6 +928,9 @@
+ 
+     filter_scroll_ = AddChildView(std::make_unique<views::ScrollView>());
+     ConfigureScroll(filter_scroll_);
++#if BUILDFLAG(IS_WIN)
++    filter_scroll_->ClipHeightTo(36, 36);
++#endif
+     filter_scroll_->SetHorizontalScrollBarMode(
+         views::ScrollView::ScrollBarMode::kHiddenButEnabled);
+     filter_scroll_->SetVerticalScrollBarMode(
+@@ -948,8 +968,9 @@
+     ConfigureScroll(scroll_);
+     scroll_->SetHorizontalScrollBarMode(
+         views::ScrollView::ScrollBarMode::kDisabled);
++    // The overview scrolls as a single surface without an extra visible rail.
+     scroll_->SetVerticalScrollBarMode(
+-        views::ScrollView::ScrollBarMode::kEnabled);
++        views::ScrollView::ScrollBarMode::kHiddenButEnabled);
+     // Bounded ScrollView already measures Grid at its actual viewport width.
+     // Reapplying the unbounded preferred width here would include the vertical
+     // scrollbar and crop the last card in layer-backed scrolling.
+@@ -1400,6 +1421,12 @@
+     const int filter_width = compact ? width() - 2 * margin
+                                      : width() - 2 * margin - search_width - 24;
+     filter_scroll_->SetBounds(margin, 82, std::max(0, filter_width), 36);
++#if BUILDFLAG(IS_WIN)
++    // A classic Windows ScrollView must receive a concrete content height;
++    // its non-overlay scrollbar layout otherwise collapses the filter row.
++    filters_->SetSize(gfx::Size(std::max(filter_width,
++        filters_->GetPreferredSize().width()), 36));
++#endif
+     search_box_->SetBounds(compact ? margin : width() - margin - search_width,
+                            compact ? 134 : 82, std::max(0, search_width), 36);
+     search_icon_->SetBounds(13, 10, 16, 16);

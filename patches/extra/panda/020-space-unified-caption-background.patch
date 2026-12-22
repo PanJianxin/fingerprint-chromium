@@ -1,0 +1,210 @@
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view.cc b/chrome/browser/ui/views/frame/browser_frame_view.cc
+--- a/chrome/browser/ui/views/frame/browser_frame_view.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view.cc
+@@ -21,6 +21,7 @@
+ #include "chrome/browser/ui/tabs/tab_types.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/grit/theme_resources.h"
+@@ -255,6 +256,8 @@
+ 
+ SkColor BrowserFrameView::GetFrameColor(
+     BrowserFrameActiveState active_state) const {
++  if (PandaSpaceOverviewIsVisible(GetBrowserView()->browser()))
++    return PANDA_SPACE_HEADER_COLOR;
+   return GetColorProvider()->GetColor(ShouldPaintAsActiveForState(active_state)
+                                           ? ui::kColorFrameActive
+                                           : ui::kColorFrameInactive);
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -467,7 +468,8 @@
+ 
+   auto* theme_service = ThemeServiceFactory::GetForProfile(
+       GetBrowserView()->browser()->profile());
+-  if (!theme_service->UsingSystemTheme()) {
++  if (!theme_service->UsingSystemTheme() &&
++      !PandaSpaceOverviewIsVisible(GetBrowserView()->browser())) {
+     PaintThemedFrame(canvas);
+   }
+ }
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+--- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/frame/browser_caption_button_container_win.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/frame/webui_tab_strip_container_view.h"
+@@ -812,6 +813,8 @@
+   // by the theme image.
+   flags.setColor(titlebar_color);
+   canvas->DrawRect(titlebar_rect, flags);
++  if (PandaSpaceOverviewIsVisible(GetBrowserView()->browser()))
++    return;
+   const gfx::ImageSkia frame_image = GetFrameImage();
+   if (!frame_image.isNull()) {
+     canvas->TileImageInt(frame_image, 0,
+diff --git a/chrome/browser/ui/views/frame/panda_space_controls.h b/chrome/browser/ui/views/frame/panda_space_controls.h
+--- a/chrome/browser/ui/views/frame/panda_space_controls.h
++++ b/chrome/browser/ui/views/frame/panda_space_controls.h
+@@ -525,7 +525,7 @@
+     PandaOpenSpaceOverview(view, panda_space_controls::CreateInstanceAction());
+   }
+ }
+-bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser) {
++bool PandaSpaceOverviewIsVisible(const BrowserWindowInterface* browser) {
+   auto* view = BrowserView::GetBrowserViewForBrowser(browser);
+   return view && PandaSpaceOverviewVisible(view);
+ }
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+--- a/chrome/browser/ui/views/frame/panda_space_overview.h
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
+ #include "chrome/browser/ui/views/frame/panda_space_window_display.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/browser/navigation_handle.h"
+@@ -1038,6 +1039,11 @@
+         card->SetPreviewsActive(false);
+     }
+     views::AccessiblePaneView::SetVisible(visible);
++    // The native caption buttons remain outside this overlay. Repaint their
++    // existing frame so its background follows the overview only while open.
++    if (auto* frame = browser_view_->browser_widget()->GetFrameView())
++      frame->SchedulePaint();
++    browser_view_->SchedulePaint();
+   }
+   void QueueClose() {
+     QueueAction(std::string(), base::RepeatingClosure());
+@@ -1420,13 +1426,15 @@
+     cc::PaintFlags flags;
+     const SkPoint points[] = {{0, 0}, {0, static_cast<SkScalar>(height())}};
+     const SkColor4f colors[] = {
+-        SkColor4f::FromColor(SkColorSetRGB(246, 247, 249)),
++        SkColor4f::FromColor(PANDA_SPACE_HEADER_COLOR),
+         SkColor4f::FromColor(SK_ColorWHITE),
+         SkColor4f::FromColor(SkColorSetRGB(247, 248, 250))};
+     const SkScalar positions[] = {0, .52f, 1};
+     flags.setShader(cc::PaintShader::MakeLinearGradient(
+         points, colors, positions, std::size(colors), SkTileMode::kClamp));
+     canvas->DrawRect(GetLocalBounds(), flags);
++    // Keep the complete title row identical to the native caption backdrop.
++    canvas->FillRect(gfx::Rect(0, 0, width(), 52), PANDA_SPACE_HEADER_COLOR);
+   }
+   void Layout(PassKey) override {
+     const int margin = width() >= 900 ? 44 : 24;
+diff --git a/chrome/browser/ui/views/frame/panda_space_ui.h b/chrome/browser/ui/views/frame/panda_space_ui.h
+--- a/chrome/browser/ui/views/frame/panda_space_ui.h
++++ b/chrome/browser/ui/views/frame/panda_space_ui.h
+@@ -5,6 +5,9 @@
+ #include <string>
+ #include "base/functional/callback.h"
+ #include "base/values.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++inline constexpr SkColor PANDA_SPACE_HEADER_COLOR = SkColorSetRGB(246, 247, 249);
+ 
+ class BrowserWindowInterface;
+ namespace gfx {
+@@ -18,7 +21,7 @@
+ void PandaSetSpaceActionHandler(PandaSpaceActionHandler handler);
+ // Idempotently show the overview; only its return action or Esc dismisses it.
+ void PandaShowSpaceOverview(BrowserWindowInterface* browser);
+-bool PandaSpaceOverviewIsVisible(BrowserWindowInterface* browser);
++bool PandaSpaceOverviewIsVisible(const BrowserWindowInterface* browser);
+ int PandaSpaceOverviewNonClientHitTest(BrowserWindowInterface* browser,
+                                        const gfx::Point& point);
+ void PandaRefreshSpaceIdentity(BrowserWindowInterface* browser);
+diff --git a/chrome/browser/ui/views/frame/themed_background.cc b/chrome/browser/ui/views/frame/themed_background.cc
+--- a/chrome/browser/ui/views/frame/themed_background.cc
++++ b/chrome/browser/ui/views/frame/themed_background.cc
+@@ -7,8 +7,10 @@
+ #include <optional>
+ 
+ #include "chrome/browser/themes/theme_properties.h"
++#include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+ #include "chrome/grit/theme_resources.h"
+ #include "ui/base/theme_provider.h"
+@@ -102,6 +104,10 @@
+                                        const views::View* view,
+                                        const BrowserView* browser_view,
+                                        ThemeChoice theme_choice) {
++  if (PandaSpaceOverviewIsVisible(browser_view->browser())) {
++    canvas->DrawColor(PANDA_SPACE_HEADER_COLOR);
++    return;
++  }
+   bool painted =
+       PaintThemeCustomImage(canvas, view, browser_view, theme_choice);
+   if (!painted) {
+@@ -114,6 +120,8 @@
+     const views::View* view,
+     const BrowserView* browser_view,
+     ThemeChoice theme_choice) {
++  if (PandaSpaceOverviewIsVisible(browser_view->browser()))
++    return PANDA_SPACE_HEADER_COLOR;
+   std::pair<int, ui::ColorId> theme_choice_info =
+       GetThemeChoiceInfo(theme_choice, view);
+   const bool will_be_painted =
+diff --git a/chrome/browser/ui/views/frame/windows_caption_button.cc b/chrome/browser/ui/views/frame/windows_caption_button.cc
+--- a/chrome/browser/ui/views/frame/windows_caption_button.cc
++++ b/chrome/browser/ui/views/frame/windows_caption_button.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/windows_caption_button.h"
++#include "chrome/browser/ui/views/frame/panda_space_ui.h"
+ 
+ #include <memory>
+ 
+@@ -74,6 +75,8 @@
+ }
+ 
+ SkColor WindowsCaptionButton::GetBaseForegroundColor() const {
++  if (PandaSpaceOverviewIsVisible(frame_view_->GetBrowserView()->browser()))
++    return SkColorSetRGB(32, 36, 44);
+   // On Windows, the caption buttons are always on the right. If the horizontal
+   // tab strip isn't rendered, then the caption buttons will always be on the
+   // toolbar.
+@@ -92,7 +95,9 @@
+   // Paint the background of the button (the semi-transparent rectangle that
+   // appears when you hover or press the button).
+   const ui::ThemeProvider* theme_provider = GetThemeProvider();
+-  const SkColor bg_color =
++  const bool overview =
++      PandaSpaceOverviewIsVisible(frame_view_->GetBrowserView()->browser());
++  const SkColor bg_color = overview ? SK_ColorTRANSPARENT :
+       GetColorProvider()->GetColor(kColorCaptionButtonBackground);
+   const SkAlpha theme_alpha = SkColorGetA(bg_color);
+   gfx::Rect bounds = GetContentsBounds();
+@@ -106,7 +111,8 @@
+             WindowFrameUtil::CalculateWindowsCaptionButtonBackgroundAlpha(
+                 theme_alpha)));
+   }
+-  if (theme_provider->HasCustomImage(IDR_THEME_WINDOW_CONTROL_BACKGROUND)) {
++  if (!overview &&
++      theme_provider->HasCustomImage(IDR_THEME_WINDOW_CONTROL_BACKGROUND)) {
+     // Figure out what portion of the background image to display
+     const int button_display_order = GetButtonDisplayOrderIndex();
+     const int base_button_width = WindowFrameUtil::kWindowsCaptionButtonWidth;

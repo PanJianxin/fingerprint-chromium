@@ -1,0 +1,86 @@
+--- a/chrome/browser/panda_native_control.h
++++ b/chrome/browser/panda_native_control.h
+@@ -28,6 +28,10 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/timer/timer.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -156,6 +160,38 @@
+   ControlEndpoint descriptor_;
+   std::atomic<bool> disconnected_{false};
+   scoped_refptr<base::SequencedTaskRunner> writer_;
++};
++
++// Go may attach only after the initial blank renderer has committed. Attaching
++// during OpenEmptyWindow's first navigation can bind the same renderer agent
++// twice, crashing it before Page.enable receives a response.
++class InitialDocumentReady : public content::WebContentsObserver {
++ public:
++  InitialDocumentReady(content::WebContents* contents,
++                       base::OnceCallback<void(bool)> callback)
++      : content::WebContentsObserver(contents), callback_(std::move(callback)) {
++    timeout_.Start(FROM_HERE, base::Seconds(10), base::BindOnce(
++        &InitialDocumentReady::Finish, weak_.GetWeakPtr(), false));
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
++        base::BindOnce(&InitialDocumentReady::Check, weak_.GetWeakPtr()));
++  }
++  void DidStopLoading() override { Check(); }
++  void WebContentsDestroyed() override { Finish(false); }
++ private:
++  void Check() {
++    auto* contents = web_contents();
++    if (contents && !contents->IsLoading() &&
++        contents->GetPrimaryMainFrame()->IsRenderFrameLive()) Finish(true);
++  }
++  void Finish(bool ready) {
++    Observe(nullptr);
++    auto callback = std::move(callback_);
++    delete this;
++    std::move(callback).Run(ready);
++  }
++  base::OnceCallback<void(bool)> callback_;
++  base::OneShotTimer timeout_;
++  base::WeakPtrFactory<InitialDocumentReady> weak_{this};
+ };
+ 
+ class Controller : public BrowserCollectionObserver {
+@@ -421,6 +457,12 @@
+         if (!value.is_string()) continue;
+         GURL url(value.GetString());
+         if (!url.is_valid()) continue;
++        if (first && url == GURL("about:blank") &&
++            browser->GetTabStripModel()->GetActiveWebContents() &&
++            browser->GetTabStripModel()->GetActiveWebContents()->GetVisibleURL() == url) {
++          first=false;
++          continue;
++        }
+         NavigateParams navigation(browser,url,ui::PAGE_TRANSITION_TYPED);
+         navigation.disposition=first?WindowOpenDisposition::CURRENT_TAB:
+             WindowOpenDisposition::NEW_BACKGROUND_TAB;
+@@ -428,8 +470,19 @@
+         Navigate(&navigation); first=false;
+       }
+     }
++    new InitialDocumentReady(browser->GetTabStripModel()->GetActiveWebContents(),
++        base::BindOnce(&Controller::InitialDocumentLoaded, weak_.GetWeakPtr(),
++                       std::move(request_id), std::move(id), config.debug_port));
++  }
++  void InitialDocumentLoaded(base::Value request_id, std::string id,
++                             int debug_port, bool ready) {
++    if (stopping_) return;
++    if (!ready || !FindBrowser(id)) {
++      Error(std::move(request_id), "initialDocumentNotReady");
++      return;
++    }
+     Reply(std::move(request_id),base::DictValue().Set("instanceId",id)
+-        .Set("debugPort",config.debug_port).Set("pid",static_cast<int>(base::GetCurrentProcId())));
++        .Set("debugPort",debug_port).Set("pid",static_cast<int>(base::GetCurrentProcId())));
+   }
+   void RetireIfClosed(std::string id,int attempt) {
+     if (stopping_ || !instances_.contains(id) || retiring_.contains(id)) return;

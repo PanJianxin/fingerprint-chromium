@@ -1,0 +1,1350 @@
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -3,6 +3,20 @@
+ // found in the LICENSE file.
+ 
+ #import "chrome/browser/ui/views/frame/browser_native_widget_mac.h"
++
++#import <Foundation/NSJSONSerialization.h>
++
++#include <cstdio>
++#include <list>
++#include <vector>
++
++#include "base/auto_reset.h"
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/task/single_thread_task_runner.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
++#include "chrome/browser/ui/views/frame/panda_space_window_display.h"
+ 
+ #import "base/apple/foundation_util.h"
+ #include "content/public/browser/panda_space_config.h"
+@@ -62,25 +76,388 @@
+ 
+ namespace {
+ 
+-void PandaHideSystemInstanceBar(NSWindow* window) {
+-  if (!window) return;
+-  NSWindow* selected = window.tabGroup.selectedWindow ?: window;
+-  if (selected.tabGroup.isTabBarVisible) [selected toggleTabBar:nil];
+-  const bool debug = base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space-debug-ui");
+-  auto visit = [&](auto&& self, NSView* view, int depth) -> void {
+-    if (!view || depth > 12) return;
+-    NSString* name = NSStringFromClass(view.class);
+-    if (debug) NSLog(@"Panda native chrome view: %@ hidden=%d", name, view.hidden);
+-    // Full-size Chromium titlebars draw their own page tab strip. AppKit's
+-    // instance strip otherwise overlays the toolbar when windows are grouped.
+-    if ([name containsString:@"TabBar"] || [name containsString:@"TabGroupBar"]) {
+-      view.hidden = YES;
+-      view.accessibilityHidden = YES;
+-    }
+-    for (NSView* child in view.subviews) self(self, child, depth + 1);
++// Process-local and diagnostic-only. Observe AppKit before NSWindow/Views
++// routing without changing the NSEvent, activation or the selected window.
++void PandaInstallAppKitPointerDiagnostics() {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "panda-native-space-diagnostics")) {
++    return;
++  }
++  static id monitor = nil;
++  if (monitor) return;
++  monitor = [NSEvent addLocalMonitorForEventsMatchingMask:
++      (NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
++       NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
++       NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp)
++      handler:^NSEvent*(NSEvent* event) {
++    static size_t count = 0;
++    if (count >= 200) return event;
++    ++count;
++    NSWindow* window = event.window;
++    NSPoint location = event.locationInWindow;
++    NSPoint screen = window ? [window convertPointToScreen:location] : NSZeroPoint;
++    NSView* frame_view = window.contentView;
++    while (frame_view.superview) frame_view = frame_view.superview;
++    NSView* hit = frame_view ? [frame_view hitTest:location] : nil;
++    NSMutableArray<NSString*>* ancestors = [NSMutableArray array];
++    for (NSView* view = hit; view && ancestors.count < 8; view = view.superview) {
++      [ancestors addObject:NSStringFromClass(view.class)];
++    }
++    NSWindow* selected = window.tabGroup.selectedWindow;
++    NSWindow* key = NSApp.keyWindow;
++    NSWindow* main = NSApp.mainWindow;
++    const NSRect frame = window ? window.frame : NSZeroRect;
++    NSDictionary* data = @{
++      @"stage": @"localNSEvent",
++      @"sample": @(count),
++      @"eventType": @(event.type),
++      @"eventNumber": @(event.eventNumber),
++      @"timestamp": @(event.timestamp),
++      @"coordinateSpace": @"appKitPointsBottomLeft",
++      @"windowNumber": @(window ? window.windowNumber : 0),
++      @"eventWindowNumber": @(event.windowNumber),
++      @"selectedWindowNumber": @(selected ? selected.windowNumber : 0),
++      @"keyWindowNumber": @(key ? key.windowNumber : 0),
++      @"mainWindowNumber": @(main ? main.windowNumber : 0),
++      @"applicationActive": @([NSApp isActive]),
++      @"windowKey": @(window ? window.isKeyWindow : NO),
++      @"localX": @(location.x), @"localY": @(location.y),
++      @"screenX": @(screen.x), @"screenY": @(screen.y),
++      @"windowX": @(frame.origin.x), @"windowY": @(frame.origin.y),
++      @"windowWidth": @(frame.size.width), @"windowHeight": @(frame.size.height),
++      @"backingScale": @(window ? window.backingScaleFactor : 0),
++      @"hitClass": hit ? NSStringFromClass(hit.class) : @"",
++      @"hitWindowNumber": @(hit.window ? hit.window.windowNumber : 0),
++      @"ancestorClasses": ancestors,
++    };
++    NSData* json = [NSJSONSerialization dataWithJSONObject:data options:0 error:nullptr];
++    if (json && json.length <= 4096) {
++      std::fprintf(stderr, "PANDA_SPACE_APPKIT %.*s\n", static_cast<int>(json.length),
++                   static_cast<const char*>(json.bytes));
++    }
++    return event;
++  }];
++}
++
++// Own only native presentation. Profiles, WebContents, page tabs and CDP
++// endpoints keep their normal Chromium owners. In particular, these windows
++// must never enter an AppKit tab group: an invisible NSTabBar still hit-tests
++// over Chromium's toolbar and routes clicks to a different profile.
++class PandaSpaceWindowDisplay {
++ public:
++  static PandaSpaceWindowDisplay& Get() {
++    static base::NoDestructor<PandaSpaceWindowDisplay> instance;
++    return *instance;
++  }
++
++  void Register(BrowserView* view) {
++    if (!view || Find(view))
++      return;
++    Entry entry;
++    entry.view = view->GetAsWeakPtr();
++    entries_.push_back(std::move(entry));
++    ObserveNativeWindows();
++    if (fallback_pending_ && IsHome(view))
++      ScheduleFallback();
++  }
++
++  // An ordinary Show is a request to present a window in its own environment,
++  // never an authorization to switch environment or activate another app.
++  bool AllowShow(BrowserView* view) {
++    Register(view);
++    if (auto* entry = Find(view))
++      entry->show_requested = true;
++    if (!selected_ && IsHome(view)) {
++      selected_ = view->GetAsWeakPtr();
++      pending_home_ = selected_;
++      // OpenEmptyWindow returns before the controller mounts home's opaque
++      // overview. Present on the next UI task, after that same-task setup.
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce([](base::WeakPtr<BrowserView> home) {
++            auto& display = Get();
++            display.pending_home_.reset();
++            if (!Usable(home.get()) || display.selected_.get() != home.get())
++              return;
++            base::AutoReset<bool> presenting(&display.presenting_, true);
++            display.RestoreAndShow(home.get());
++          }, pending_home_));
++      return false;
++    }
++    if (!presenting_ && pending_home_ && pending_home_.get() == view)
++      return false;
++    return selected_ && SameProfile(selected_.get(), view);
++  }
++
++  bool AllowActivation(BrowserView* view) const {
++    return selected_ && SameProfile(selected_.get(), view) &&
++           (presenting_ || NSApp.isActive);
++  }
++
++  BrowserWindowInterface* Selected() const {
++    return Usable(selected_.get()) ? selected_->browser() : nullptr;
++  }
++
++  bool Select(BrowserWindowInterface* browser, bool activate) {
++    BrowserView* view = browser ? BrowserView::GetBrowserViewForBrowser(browser)
++                               : nullptr;
++    if (!Usable(view))
++      return false;
++    Register(view);
++    // The selected identity is the profile's normal browser. A popup remains
++    // native, in the same environment, with its own geometry and opener.
++    BrowserView* target =
++        view->browser()->is_type_normal() ? view : FindNormal(view);
++    if (!target)
++      target = view;
++    auto target_weak = target->GetAsWeakPtr();
++    if (auto* entry = Find(target))
++      entry->show_requested = true;
++    if (selected_ && selected_->browser()->is_type_normal()) {
++      const gfx::Rect bounds = selected_->GetWidget()->GetRestoredBounds();
++      if (!bounds.IsEmpty())
++        shared_bounds_ = bounds;
++    }
++    selected_ = target_weak;
++    pending_home_.reset();
++    fallback_pending_ = false;
++    base::AutoReset<bool> presenting(&presenting_, true);
++    if (target->browser()->is_type_normal() && !shared_bounds_.IsEmpty())
++      target->GetWidget()->SetBoundsConstrained(shared_bounds_);
++
++    // Copy weak handles before native visibility calls, which may notify
++    // observers synchronously. Never keep an Entry pointer across Show/Hide.
++    std::vector<base::WeakPtr<BrowserView>> windows;
++    for (const Entry& entry : entries_)
++      windows.push_back(entry.view);
++    for (const auto& window_view : windows) {
++      if (!Usable(window_view.get()))
++        continue;
++      if (SameProfile(target_weak.get(), window_view.get()))
++        continue;
++      Hide(window_view.get());
++    }
++    if (!Usable(target_weak.get()))
++      return false;
++    RestoreAndShow(target_weak.get());
++    for (const auto& window_view : windows) {
++      if (!Usable(window_view.get()) || window_view.get() == target_weak.get() ||
++          !SameProfile(target_weak.get(), window_view.get()))
++        continue;
++      if (const auto* entry = Find(window_view.get());
++          entry && entry->show_requested)
++        RestoreAndShow(window_view.get());
++    }
++    if (activate && Usable(target_weak.get())) {
++      // Explicit user/API selection is the sole cross-application activation
++      // path. The guard lets its native Activate through without recursion.
++      target_weak->Activate();
++      NSWindow* native = NativeWindow(target_weak.get());
++      if (native.attachedSheet)
++        [native.attachedSheet makeKeyAndOrderFront:nil];
++    }
++    return Usable(target_weak.get());
++  }
++
++  void Unregister(BrowserView* view) {
++    const bool was_selected = selected_.get() == view;
++    if (was_selected && view->GetWidget()) {
++      const gfx::Rect bounds = view->GetWidget()->GetRestoredBounds();
++      if (!bounds.IsEmpty())
++        shared_bounds_ = bounds;
++      selected_.reset();
++    }
++    // Erase weak registration before the BrowserView/NSWindow are destroyed.
++    entries_.remove_if([view](const Entry& entry) {
++      return !entry.view || entry.view.get() == view;
++    });
++    if (was_selected && !browser_shutdown::IsTryingToQuit()) {
++      fallback_pending_ = true;
++      ScheduleFallback();
++    }
++  }
++
++ private:
++  struct NativeMask {
++    NSWindow* __weak window = nil;
++    CGFloat alpha = 1;
++    BOOL ignores_mouse = NO;
+   };
+-  visit(visit, selected.contentView.superview, 0);
+-}
++  struct Entry {
++    base::WeakPtr<BrowserView> view;
++    bool show_requested = false;
++    std::vector<NativeMask> native_masks;
++  };
++
++  static bool Usable(BrowserView* view) {
++    return view && view->GetWidget() && !view->GetWidget()->IsClosed();
++  }
++  static bool SameProfile(BrowserView* a, BrowserView* b) {
++    return a && b && a->GetProfile() == b->GetProfile();
++  }
++  static bool IsHome(BrowserView* view) {
++    return view && view->browser()->is_type_normal() &&
++           view->GetProfile()->GetPath().BaseName().value() == "Default" &&
++           !content::panda::GetSpaceConfig(view->GetProfile()->GetPath()).enabled;
++  }
++  static NSWindow* NativeWindow(BrowserView* view) {
++    return Usable(view)
++               ? view->GetWidget()->GetNativeWindow().GetNativeNSWindow()
++               : nil;
++  }
++  Entry* Find(BrowserView* view) {
++    for (Entry& entry : entries_) {
++      if (entry.view.get() == view)
++        return &entry;
++    }
++    return nullptr;
++  }
++  BrowserView* FindNormal(BrowserView* view) {
++    for (const Entry& entry : entries_) {
++      if (Usable(entry.view.get()) && SameProfile(entry.view.get(), view) &&
++          entry.view->browser()->is_type_normal())
++        return entry.view.get();
++    }
++    return nullptr;
++  }
++  void MaskWindow(Entry& entry, NSWindow* window, int depth = 0) {
++    if (!window || depth > 16)
++      return;
++    bool saved = false;
++    for (const NativeMask& mask : entry.native_masks)
++      saved |= mask.window == window;
++    if (!saved) {
++      NativeMask mask;
++      mask.window = window;
++      mask.alpha = window.alphaValue;
++      mask.ignores_mouse = window.ignoresMouseEvents;
++      entry.native_masks.push_back(std::move(mask));
++    }
++    window.alphaValue = 0;
++    window.ignoresMouseEvents = YES;
++    for (NSWindow* child in window.childWindows)
++      MaskWindow(entry, child, depth + 1);
++    // Sheets may be presented separately from childWindows during animation.
++    if (window.attachedSheet &&
++        ![window.childWindows containsObject:window.attachedSheet])
++      MaskWindow(entry, window.attachedSheet, depth + 1);
++  }
++  void Hide(BrowserView* view) {
++    Entry* entry = Find(view);
++    NSWindow* native = NativeWindow(view);
++    if (!entry || !native)
++      return;
++    if (native.attachedSheet || !entry->native_masks.empty()) {
++      // AppKit loses an attached sheet when its parent is ordered out. Public
++      // alpha/input suppression preserves that native sheet across switches.
++      MaskWindow(*entry, native);
++    } else {
++      view->GetWidget()->Hide();
++    }
++  }
++  void RestoreAndShow(BrowserView* view) {
++    Entry* entry = Find(view);
++    if (!entry)
++      return;
++    for (const NativeMask& mask : entry->native_masks) {
++      if (NSWindow* native = mask.window) {
++        native.alphaValue = mask.alpha;
++        native.ignoresMouseEvents = mask.ignores_mouse;
++      }
++    }
++    entry->native_masks.clear();
++    if (!view->GetWidget()->IsVisible())
++      view->GetWidget()->ShowInactive();
++  }
++  void ObserveNativeWindows() {
++    if (sheet_observer_)
++      return;
++    key_observer_ = [NSNotificationCenter.defaultCenter
++        addObserverForName:NSWindowDidBecomeKeyNotification
++                    object:nil
++                     queue:nil
++                usingBlock:^(NSNotification* notification) {
++      if (presenting_)
++        return;
++      NSWindow* native = base::apple::ObjCCast<NSWindow>(notification.object);
++      for (const Entry& entry : entries_) {
++        if (NativeWindow(entry.view.get()) != native || !native.isVisible ||
++            native.alphaValue == 0 || native.ignoresMouseEvents)
++          continue;
++        if (selected_ && SameProfile(selected_.get(), entry.view.get()) &&
++            (selected_.get() == entry.view.get() ||
++             !entry.view->browser()->is_type_normal()))
++          return;
++        // Dock/window-menu activation bypasses NativeWidgetMac::Activate.
++        // Adopt the actual key window, after AppKit finishes its notification;
++        // this is current native state, never a last-used/history fallback.
++        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++            FROM_HERE, base::BindOnce([](base::WeakPtr<BrowserView> view) {
++              auto& display = Get();
++              NSWindow* window = NativeWindow(view.get());
++              if (Usable(view.get()) && window.isKeyWindow &&
++                  window.alphaValue > 0 && !window.ignoresMouseEvents)
++                display.Select(view->browser(), false);
++            }, entry.view));
++        return;
++      }
++    }];
++    sheet_observer_ = [NSNotificationCenter.defaultCenter
++        addObserverForName:NSWindowWillBeginSheetNotification
++                    object:nil
++                     queue:nil
++                usingBlock:^(NSNotification* notification) {
++      NSWindow* parent = base::apple::ObjCCast<NSWindow>(notification.object);
++      for (Entry& entry : entries_) {
++        if (NativeWindow(entry.view.get()) == parent &&
++            (!selected_ || !SameProfile(selected_.get(), entry.view.get()))) {
++          // Mask the background parent before beginSheet orders its sheet.
++          MaskWindow(entry, parent);
++          __weak NSWindow* weak_parent = parent;
++          dispatch_async(dispatch_get_main_queue(), ^{
++            // The attachedSheet property is populated after the notification.
++            // Preserve the real sheet; only presentation/input are suppressed.
++            for (Entry& pending : entries_) {
++              if (weak_parent && NativeWindow(pending.view.get()) == weak_parent &&
++                  (!selected_ ||
++                   !SameProfile(selected_.get(), pending.view.get())))
++                MaskWindow(pending, weak_parent);
++            }
++          });
++          break;
++        }
++      }
++    }];
++  }
++  void ScheduleFallback() {
++    if (fallback_scheduled_)
++      return;
++    fallback_scheduled_ = true;
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce([] {
++          auto& display = Get();
++          display.fallback_scheduled_ = false;
++          if (!display.fallback_pending_ || display.selected_ ||
++              browser_shutdown::IsTryingToQuit())
++            return;
++          for (const Entry& entry : display.entries_) {
++            if (Usable(entry.view.get()) && IsHome(entry.view.get())) {
++              display.Select(entry.view->browser(), false);
++              return;
++            }
++          }
++        }));
++  }
++
++  std::list<Entry> entries_;
++  base::WeakPtr<BrowserView> selected_;
++  base::WeakPtr<BrowserView> pending_home_;
++  id __strong sheet_observer_ = nil;
++  id __strong key_observer_ = nil;
++  gfx::Rect shared_bounds_;
++  bool presenting_ = false;
++  bool fallback_pending_ = false;
++  bool fallback_scheduled_ = false;
++};
+ 
+ AppShimHost* GetHostForBrowser(BrowserView* browser_view) {
+   auto* const shim_manager = apps::AppShimManager::Get();
+@@ -167,6 +544,42 @@
+ 
+ BrowserNativeWidgetMac::~BrowserNativeWidgetMac() = default;
+ 
++base::ScopedClosureRunner PandaAcquireSpaceCompositorForCapture(
++    gfx::NativeWindow window, gfx::NativeWindow fallback_window) {
++  auto* host = views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(window);
++  const bool fallback_used = !host && !!fallback_window;
++  if (fallback_used)
++    host = views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(fallback_window);
++  auto scope = host ? host->AcquireCompositorForCapture()
++                    : base::ScopedClosureRunner();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "panda-native-space-diagnostics")) {
++    static size_t samples = 0;
++    if (samples++ < 128) {
++      std::fprintf(stderr,
++                   "PANDA_SPACE_PREVIEW {\"stage\":\"parentCompositor\","
++                   "\"hasContentsWindow\":%s,\"hasOwnerWindow\":%s,"
++                   "\"fallbackUsed\":%s,\"hostFound\":%s,\"scopeActive\":%s}\n",
++                   window ? "true" : "false", fallback_window ? "true" : "false",
++                   fallback_used ? "true" : "false", host ? "true" : "false",
++                   scope ? "true" : "false");
++    }
++  }
++  return scope;
++}
++
++bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser) {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++         PandaSpaceWindowDisplay::Get().Select(browser, true);
++}
++
++BrowserWindowInterface* PandaGetSelectedSpaceBrowser() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")
++             ? PandaSpaceWindowDisplay::Get().Selected()
++             : nullptr;
++}
++
++
+ BrowserWindowTouchBarController* BrowserNativeWidgetMac::GetTouchBarController()
+     const {
+   return [touch_bar_delegate_ touchBarController];
+@@ -228,6 +641,8 @@
+ 
+ void BrowserNativeWidgetMac::OnWidgetDestroyed(views::Widget* widget) {
+   CHECK(browser_view_);
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space"))
++    PandaSpaceWindowDisplay::Get().Unregister(browser_view_);
+   if (UsesRemoteCocoaApplicationHost(browser_view_->browser())) {
+     chrome::RemoveCommandObserver(browser_view_->browser(), IDC_BACK, this);
+     chrome::RemoveCommandObserver(browser_view_->browser(), IDC_FORWARD, this);
+@@ -550,47 +965,35 @@
+ }
+ 
+ void BrowserNativeWidgetMac::Activate() {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      !PandaSpaceWindowDisplay::Get().AllowActivation(browser_view_))
++    return;
+   views::NativeWidgetMac::Activate();
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
+-    __weak NSWindow* window = GetNSWindowHost()->GetInProcessNSWindow();
+-    dispatch_async(dispatch_get_main_queue(), ^{ PandaHideSystemInstanceBar(window); });
+-  }
+ }
+ 
+ void BrowserNativeWidgetMac::Show(ui::mojom::WindowShowState show_state,
+                                   const gfx::Rect& restore_bounds) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    auto& display = PandaSpaceWindowDisplay::Get();
++    if (!display.AllowShow(browser_view_))
++      return;
++    // Ordinary Chromium Show requests never bring the app to the foreground.
++    // Explicit Select performs a separate, scoped Activate after presentation.
++    views::NativeWidgetMac::Show(ui::mojom::WindowShowState::kInactive,
++                                restore_bounds);
++    return;
++  }
+   views::NativeWidgetMac::Show(show_state, restore_bounds);
+-  const auto& config = content::panda::GetSpaceConfig(
+-      browser_view_->browser()->profile()->GetPath());
++}
++
++void BrowserNativeWidgetMac::OnWindowInitialized() {
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
+-    __weak NSWindow* weak_window = GetNSWindowHost()->GetInProcessNSWindow();
+-    // AppKit creates its group tab bar while ordering the window. Hide it after
+-    // that layout pass; the native Chromium overview owns instance navigation.
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-      PandaHideSystemInstanceBar(weak_window);
+-    });
+-  }
+-}
+-
+-void BrowserNativeWidgetMac::OnWindowInitialized() {
+-  const auto& config = content::panda::GetSpaceConfig(
+-      browser_view_->browser()->profile()->GetPath());
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space")) {
++    PandaInstallAppKitPointerDiagnostics();
+     NSWindow* window = GetNSWindowHost()->GetInProcessNSWindow();
+-    window.tabbingIdentifier = base::SysUTF8ToNSString(
+-        "PandaBrowser/NativeSpace");
+-    window.tabbingMode = NSWindowTabbingModePreferred;
+-    window.tab.title = base::SysUTF8ToNSString(config.name);
+-    for (NSWindow* existing in NSApp.windows) {
+-      if (existing != window &&
+-          [existing.tabbingIdentifier isEqualToString:window.tabbingIdentifier]) {
+-        NSWindow* selected = existing.tabGroup.selectedWindow ?: existing;
+-        [existing addTabbedWindow:window ordered:NSWindowAbove];
+-        existing.tabGroup.selectedWindow = selected;
+-        break;
+-      }
+-    }
+-    if (window.tabGroup.isTabBarVisible) [window toggleTabBar:nil];
++    // AppKit's tab bar is a separate event target even when its views are
++    // hidden. Native page tabs remain Chromium-owned; environments are switched
++    // by the explicit presentation manager instead of system window tabbing.
++    window.tabbingMode = NSWindowTabbingModeDisallowed;
+   }
+   if (auto* bridge = GetInProcessNSWindowBridge()) {
+     bridge->SetCommandDispatcher([[ChromeCommandDispatcherDelegate alloc] init],
+@@ -605,6 +1008,9 @@
+ 
+ void BrowserNativeWidgetMac::OnWindowDestroying(
+     gfx::NativeWindow native_window) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
++      browser_view_)
++    PandaSpaceWindowDisplay::Get().Unregister(browser_view_);
+   // Clear delegates set in CreateNSWindow() to prevent objects with a reference
+   // to |window| attempting to validate commands by looking for a Browser*.
+   NativeWidgetMacNSWindow* ns_window =
+diff --git a/chrome/browser/panda_native_control.h b/chrome/browser/panda_native_control.h
+--- a/chrome/browser/panda_native_control.h
++++ b/chrome/browser/panda_native_control.h
+@@ -32,6 +32,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/frame/panda_space_profile_lifecycle.h"
+ #include "chrome/browser/ui/views/frame/panda_space_ui.h"
++#include "chrome/browser/ui/views/frame/panda_space_window_display.h"
+ #include "components/keep_alive_registry/keep_alive_types.h"
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
+ #include "content/public/browser/panda_space_config.h"
+@@ -132,10 +133,62 @@
+     GlobalBrowserCollection::GetInstance()->ForEach(
+         [&](BrowserWindowInterface* browser) {
+           const auto& config=content::panda::GetSpaceConfig(browser->GetProfile()->GetPath());
+-          if (config.enabled && config.instance_id == id) { found=browser; return false; }
++          if (config.enabled && config.instance_id == id) {
++            if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++              found=browser; return false;
++            }
++            if (!found) found=browser;
++          }
+           return true;
+-        },BrowserCollection::Order::kActivation);
++        });
+     return found;
++  }
++  BrowserWindowInterface* EnsureHomeBrowser(Profile* profile) {
++    if (!profile || !g_browser_process->profile_manager() ||
++        profile->GetPath() != g_browser_process->profile_manager()
++                                  ->user_data_dir().AppendASCII("Default"))
++      return nullptr;
++    BrowserWindowInterface* home=nullptr;
++    GlobalBrowserCollection::GetInstance()->ForEach(
++        [&](BrowserWindowInterface* browser) {
++          if (browser->GetProfile() == profile &&
++              browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++            home=browser; return false;
++          }
++          return true;
++        });
++    if (!home) home=chrome::OpenEmptyWindow(profile,false);
++    // Mount the unproxied host's overview before returning to the event loop.
++    // The display manager may present the first home host inactive; managed
++    // instance creation never selects a different environment.
++    if (home) PandaShowSpaceOverview(home);
++    return home;
++  }
++  void PresentOverview(base::Value request_id,BrowserWindowInterface* browser) {
++    if (!browser) { Error(std::move(request_id),"hostWindowUnavailable"); return; }
++    PandaShowSpaceOverview(browser);
++    if (!PandaSelectSpaceBrowser(browser)) {
++      Error(std::move(request_id),"windowSelectionFailed"); return;
++    }
++    Reply(std::move(request_id),base::DictValue());
++  }
++  void HomeLoadedForOverview(base::Value request_id,Profile* profile) {
++    if (stopping_) return;
++    PresentOverview(std::move(request_id),EnsureHomeBrowser(profile));
++  }
++  void ShowOverview(base::Value request_id) {
++    if (auto* selected=PandaGetSelectedSpaceBrowser()) {
++      PresentOverview(std::move(request_id),selected); return;
++    }
++    auto* manager=g_browser_process->profile_manager();
++    if (!manager) { Error(std::move(request_id),"hostWindowUnavailable"); return; }
++    const auto home_path=manager->user_data_dir().AppendASCII("Default");
++    if (auto* home=manager->GetProfileByPath(home_path)) {
++      PresentOverview(std::move(request_id),EnsureHomeBrowser(home)); return;
++    }
++    manager->CreateProfileAsync(home_path,base::BindOnce(
++        &Controller::HomeLoadedForOverview,weak_.GetWeakPtr(),
++        std::move(request_id)));
+   }
+   std::vector<BrowserWindowInterface*> FindBrowsers(const std::string& id) {
+     std::vector<BrowserWindowInterface*> result;
+@@ -176,18 +229,7 @@
+       return;
+     }
+     if (*method == "showOverview") {
+-      BrowserWindowInterface* current=nullptr;
+-      GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* browser) {
+-        current=browser; return false;
+-      },BrowserCollection::Order::kActivation);
+-      if (!current) {
+-        auto* profile=ProfileManager::GetLastUsedProfileIfLoaded();
+-        if (profile) current=chrome::OpenEmptyWindow(profile,false);
+-      }
+-      if (!current) { Error(id->Clone(),"hostWindowUnavailable"); return; }
+-      current->GetWindow()->Activate();
+-      PandaShowSpaceOverview(current);
+-      Reply(id->Clone(),base::DictValue()); return;
++      ShowOverview(id->Clone()); return;
+     }
+     const auto* instance_id=params->FindString("instanceId");
+     if (!instance_id) { Error(id->Clone(),"instanceRequired"); return; }
+@@ -214,7 +256,9 @@
+       Reply(id->Clone(),base::DictValue()); return;
+     }
+     if (*method == "focusInstance") {
+-      browser->GetWindow()->Activate();
++      if (!PandaSelectSpaceBrowser(browser)) {
++        Error(id->Clone(),"windowSelectionFailed"); return;
++      }
+       Reply(id->Clone(),base::DictValue()); return;
+     }
+     if (*method == "setAgentState") {
+@@ -274,18 +318,48 @@
+     if (!config.enabled || config.instance_id != id || config.debug_port <= 0) {
+       Error(std::move(request_id),"profileConfigurationMismatch"); RetireIfClosed(id,0); return;
+     }
+-    // A persistent native host window remains behind the managed windows, so
+-    // returning the last instance leaves the same visible Space host available.
+-    const auto home_path = g_browser_process->profile_manager()->user_data_dir().AppendASCII("Default");
+-    auto* home = g_browser_process->profile_manager()->GetProfileByPath(home_path);
+-    bool has_home = false;
+-    GlobalBrowserCollection::GetInstance()->ForEach([&](BrowserWindowInterface* window) {
+-      if (window->GetProfile() == home) has_home = true;
+-      return true;
+-    });
+-    if (home && !has_home) {
+-      if (auto* window = chrome::OpenEmptyWindow(home,false)) PandaShowSpaceOverview(window);
+-    }
++    // Retain the home host for the display manager's last-instance fallback.
++    // Its first presentation may be inactive; managed instances stay hidden.
++    auto* manager=g_browser_process->profile_manager();
++    const auto home_path=manager->user_data_dir().AppendASCII("Default");
++    auto* home=manager->GetProfileByPath(home_path);
++    if (!home) {
++      // Keep ownership pending while Default loads. A concurrent close must
++      // cancel opening, not unload the managed Profile under this callback.
++      opening_.insert(id);
++      manager->CreateProfileAsync(home_path,base::BindOnce(
++          &Controller::HomeLoadedForInstance,weak_.GetWeakPtr(),
++          std::move(request_id),std::move(id),std::move(params)));
++      return;
++    }
++    if (!EnsureHomeBrowser(home)) {
++      Error(std::move(request_id),"hostWindowUnavailable");
++      RetireIfClosed(id,0); return;
++    }
++    OpenInstanceBrowser(std::move(request_id),std::move(id),
++                        std::move(params),profile);
++  }
++  void HomeLoadedForInstance(base::Value request_id,std::string id,
++                             base::DictValue params,Profile* home) {
++    if (stopping_) return;
++    opening_.erase(id);
++    if (cancelled_.erase(id)) {
++      Error(std::move(request_id),"openCancelled"); RetireIfClosed(id,0); return;
++    }
++    auto* manager=g_browser_process->profile_manager();
++    auto item=instances_.find(id);
++    auto* profile=manager && item != instances_.end()
++        ? manager->GetProfileByPath(item->second) : nullptr;
++    if (!profile || !EnsureHomeBrowser(home)) {
++      Error(std::move(request_id),"hostWindowUnavailable");
++      RetireIfClosed(id,0); return;
++    }
++    OpenInstanceBrowser(std::move(request_id),std::move(id),
++                        std::move(params),profile);
++  }
++  void OpenInstanceBrowser(base::Value request_id,std::string id,
++                           base::DictValue params,Profile* profile) {
++    const auto& config=content::panda::GetSpaceConfig(profile->GetPath());
+     auto* browser=chrome::OpenEmptyWindow(profile,false);
+     if (!browser) { Error(std::move(request_id),"windowCreationFailed"); RetireIfClosed(id,0); return; }
+     instances_[id]=profile->GetPath();
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+--- a/chrome/browser/ui/views/frame/panda_space_overview.h
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -3,6 +3,7 @@
+ #define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_OVERVIEW_H_
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <iterator>
+ #include <map>
+ #include <memory>
+@@ -12,6 +13,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/weak_ptr.h"
+@@ -23,6 +25,7 @@
+ #include "base/task/bind_post_task.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "cc/paint/paint_shader.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -35,10 +38,12 @@
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/panda_space_window_display.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/panda_space_config.h"
++#include "content/public/browser/render_widget_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -77,6 +82,7 @@
+ #include "ui/views/layout/box_layout_view.h"
+ #include "ui/views/view_observer.h"
+ #include "ui/views/view_shadow.h"
++#include "ui/views/widget/widget_observer.h"
+ 
+ // This is an in-process native Views overview, not a screencast. The selected
+ // Browser/Profile remains the owner of its real WebContents, input and tabs.
+@@ -108,6 +114,7 @@
+   bool agent_active = false;
+   SkColor color = kBlue;
+   base::WeakPtr<content::WebContents> contents;
++  base::WeakPtr<BrowserView> owner;
+ };
+ 
+ // UI-only ordinals are shared by overview windows and retained for this native
+@@ -417,6 +424,7 @@
+   }
+   void Update(const Instance& instance, bool selected) {
+     selected_ = selected;
++    owner_ = instance.owner;
+     if (name_->GetText() != base::UTF8ToUTF16(instance.name))
+       name_->SetText(base::UTF8ToUTF16(instance.name));
+     const auto count = base::NumberToString16(instance.tab_count) + u" 个页签";
+@@ -465,13 +473,17 @@
+       subscription_.reset();
+       thumbnail_.reset();
+       copy_pending_ = false;
++      waiting_for_surface_ = false;
+       capture_scheduled_ = false;
++      capture_deadline_.Stop();
+       surface_capture_.RunAndReset();
++      compositor_capture_.RunAndReset();
+       return;
+     }
+     // Keep the last frame for instant reopening, but request a fresh native
+     // surface every time the overview becomes visible again.
+     captured_native_preview_ = false;
++    native_failure_count_ = 0;
+     if (web_contents()) {
+       if (auto* helper = ThumbnailTabHelper::FromWebContents(web_contents())) {
+         thumbnail_ = helper->thumbnail();
+@@ -498,6 +510,15 @@
+       return;
+     captured_native_preview_ = false;
+     ++preview_generation_;
++    // A new title/URL must never be paired with the preceding document image.
++    image_->SetImage(gfx::ImageSkia());
++    empty_->SetText(u"正在准备预览");
++    empty_->SetVisible(true);
++  }
++  void WebContentsDestroyed() override {
++    SetPreviewsActive(false);
++    FinishCapture();
++    Observe(nullptr);
+   }
+   void TitleWasSet(content::NavigationEntry*) override {
+     chrome_->Update(web_contents());
+@@ -518,6 +539,7 @@
+     RequestPreview();
+   }
+   void OnVisibilityChanged(content::Visibility) override { RequestPreview(); }
++  void RenderViewReady() override { RequestPreview(); }
+   void RequestPreview() {
+     if (!previews_active_ || captured_native_preview_ || copy_pending_ ||
+         capture_scheduled_)
+@@ -533,43 +555,148 @@
+         !web_contents())
+       return;
+     auto* view = web_contents()->GetRenderWidgetHostView();
+-    if (!view || !view->IsSurfaceAvailableForCopy())
+-      return;
++    if (!view) {
++      TracePreview("noRenderView", false);
++      return;
++    }
++    copy_pending_ = true;
++    waiting_for_surface_ = false;
++    surface_retry_requested_ = false;
++    const size_t request = ++capture_request_;
++    const size_t generation = preview_generation_;
++    capture_generation_ = generation;
++    // Acquire BEFORE testing surface availability: an off-screen native
++    // window may never have produced a surface. HiddenButPainting allows the
++    // renderer to draw without showing/focusing an NSWindow or telling the
++    // document it is visible. Empty size preserves the real page viewport.
++#if BUILDFLAG(IS_MAC)
++    // The native Widget's parent compositor otherwise stays suspended while
++    // its NSWindow is hidden, even though the renderer is HiddenButPainting.
++    // This scoped native bridge never shows/orders/focuses the OS window.
++    const gfx::NativeWindow owner_window =
++        owner_ && owner_->GetWidget() ? owner_->GetWidget()->GetNativeWindow()
++                                     : gfx::NativeWindow();
++    compositor_capture_ = PandaAcquireSpaceCompositorForCapture(
++        web_contents()->GetTopLevelNativeWindow(), owner_window);
++#endif
++    surface_capture_ = web_contents()->IncrementCapturerCount(
++        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
++        /*is_activity=*/false);
++    // A watchdog bounds the renderer roundtrip plus the one-off native copy;
++    // it never blocks the UI thread or delays an already available frame.
++    capture_deadline_.Start(
++        FROM_HERE, base::Seconds(4),
++        base::BindOnce(&InstanceCard::OnCaptureDeadline,
++                       weak_factory_.GetWeakPtr(), request));
++    view->GetRenderWidgetHost()->InsertVisualStateCallback(
++        base::BindPostTaskToCurrentDefault(base::BindOnce(
++            &InstanceCard::OnVisualStateReady, weak_factory_.GetWeakPtr(),
++            request, generation)));
++  }
++  void OnVisualStateReady(size_t request, size_t generation, bool success) {
++    TracePreview("visualReady", success);
++    if (!copy_pending_ || request != capture_request_)
++      return;
++    if (!previews_active_ || !success || !web_contents() ||
++        generation != preview_generation_) {
++      FinishCapture();
++      if (generation != preview_generation_)
++        RequestPreview();
++      return;
++    }
++    auto* view = web_contents()->GetRenderWidgetHostView();
++    if (!view || !view->IsSurfaceAvailableForCopy()) {
++      TracePreview("surfaceUnavailable", false);
++      // Keep both scopes until a real native thumbnail arrives, or the
++      // watchdog expires. VisualState can precede Viz surface activation.
++      waiting_for_surface_ = true;
++      return;
++    }
+     const gfx::Size source = view->GetViewBounds().size();
+-    if (source.IsEmpty())
+-      return;
++    if (source.IsEmpty()) {
++      TracePreview("emptyBounds", false);
++      waiting_for_surface_ = true;
++      return;
++    }
++    waiting_for_surface_ = false;
+     const double scale =
+         std::min(960.0 / source.width(), 540.0 / source.height());
+     const gfx::Size target(
+         std::max(1, static_cast<int>(source.width() * scale)),
+         std::max(1, static_cast<int>(source.height() * scale)));
+-    copy_pending_ = true;
+-    surface_capture_ = web_contents()->IncrementCapturerCount(
+-        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
+-        /*is_activity=*/false);
+-    // This is an asynchronous deadline, not an action delay or a synchronous
+-    // wait.
++    // DelegatedFrameHost's native CopyFromSurface path already owns a
++    // ScopedKeepSurfaceAlive until its result. No CDP/video stream is involved.
+     view->CopyFromSurface(
+         gfx::Rect(), target, base::Seconds(2),
+         base::BindPostTaskToCurrentDefault(
+             base::BindOnce(&InstanceCard::OnNativePreview,
+-                           weak_factory_.GetWeakPtr(), preview_generation_)));
+-  }
+-  void OnNativePreview(size_t generation,
++                           weak_factory_.GetWeakPtr(), request, generation)));
++  }
++  void FinishCapture() {
++    capture_deadline_.Stop();
++    copy_pending_ = false;
++    waiting_for_surface_ = false;
++    surface_capture_.RunAndReset();
++    compositor_capture_.RunAndReset();
++  }
++  void OnCaptureDeadline(size_t request) {
++    if (!copy_pending_ || request != capture_request_)
++      return;
++    TracePreview("deadline", false);
++    FinishCapture();
++    if (!image_->HasImage())
++      empty_->SetText(u"暂无页面预览");
++  }
++  void OnNativePreview(size_t request, size_t generation,
+                        const content::CopyFromSurfaceResult& result) {
++    if (!copy_pending_ || request != capture_request_)
++      return;
+     const bool usable = result.has_value() && !result->bitmap.drawsNothing();
+-    if (usable && generation == preview_generation_)
++    TracePreview("copyResult", usable);
++    const bool current_generation = generation == preview_generation_;
++    if (usable && current_generation)
+       captured_native_preview_ = true;
+-    surface_capture_.RunAndReset();
+-    copy_pending_ = false;
+-    if (usable)
++    FinishCapture();
++    // A completed old copy must not overwrite the current document's image.
++    if (usable && current_generation)
+       SetPreview(gfx::ImageSkia::CreateFrom1xBitmap(result->bitmap));
+-    if (generation != preview_generation_)
++    // One retry covers a surface replacement between activation and copying;
++    // failed/closed/crashed renderers never create a continuous capture loop.
++    if (generation != preview_generation_ ||
++        (!usable && ++native_failure_count_ < 2))
+       RequestPreview();
+   }
++  void TracePreview(const char* stage, bool success) {
++    if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++            "panda-native-space-diagnostics"))
++      return;
++    static size_t samples = 0;
++    if (samples++ >= 256)
++      return;
++    std::fprintf(stderr,
++                 "PANDA_SPACE_PREVIEW {\"stage\":\"%s\",\"success\":%s,"
++                 "\"parentScopeActive\":%s,\"contentsScopeActive\":%s,"
++                 "\"copyPending\":%s}\n",
++                 stage, success ? "true" : "false",
++                 compositor_capture_ ? "true" : "false",
++                 surface_capture_ ? "true" : "false",
++                 copy_pending_ ? "true" : "false");
++  }
+   void OnThumbnail(gfx::ImageSkia image) {
+-    if (!captured_native_preview_)
+-      SetPreview(std::move(image));
++    // ThumbnailImage can return a cached preceding document and has no URL or
++    // generation token. Use it only as a native frame-ready signal; the pixels
++    // shown here always come from our generation-checked one-off surface copy.
++    if (image.isNull() || !previews_active_ || !copy_pending_ ||
++        !waiting_for_surface_ || surface_retry_requested_)
++      return;
++    waiting_for_surface_ = false;
++    surface_retry_requested_ = true;
++    TracePreview("surfaceReadyRetry", true);
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&InstanceCard::OnVisualStateReady,
++                       weak_factory_.GetWeakPtr(), capture_request_,
++                       capture_generation_, true));
+   }
+   void SetPreview(gfx::ImageSkia image) {
+     if (image.isNull())
+@@ -609,13 +736,19 @@
+     detail_->SetBounds(28, preview_height + 38, std::max(0, width() - 30), 22);
+     LayoutSuperclass<views::Button>(this);
+   }
++  base::WeakPtr<BrowserView> owner_;
+   bool selected_ = false;
+   bool agent_active_ = false;
+   bool previews_active_ = false;
+   bool captured_native_preview_ = false;
+   bool copy_pending_ = false;
++  bool waiting_for_surface_ = false;
++  bool surface_retry_requested_ = false;
+   bool capture_scheduled_ = false;
+   size_t preview_generation_ = 0;
++  size_t capture_request_ = 0;
++  size_t capture_generation_ = 0;
++  int native_failure_count_ = 0;
+   raw_ptr<views::View> preview_ = nullptr;
+   raw_ptr<NativePreviewChrome> chrome_ = nullptr;
+   raw_ptr<NativePreview> image_ = nullptr;
+@@ -631,6 +764,8 @@
+   scoped_refptr<ThumbnailImage> thumbnail_;
+   std::unique_ptr<ThumbnailImage::Subscription> subscription_;
+   base::ScopedClosureRunner surface_capture_;
++  base::ScopedClosureRunner compositor_capture_;
++  base::OneShotTimer capture_deadline_;
+   base::WeakPtrFactory<InstanceCard> weak_factory_{this};
+ };
+ 
+@@ -737,6 +872,7 @@
+ 
+ class Overview : public views::AccessiblePaneView,
+                  public views::ViewObserver,
++                 public views::WidgetObserver,
+                  public views::TextfieldController,
+                  public BrowserCollectionObserver,
+                  public TabStripModelObserver {
+@@ -814,13 +950,16 @@
+         views::ScrollView::ScrollBarMode::kDisabled);
+     scroll_->SetVerticalScrollBarMode(
+         views::ScrollView::ScrollBarMode::kEnabled);
+-    scroll_->SetUseContentsPreferredSize(true);
++    // Bounded ScrollView already measures Grid at its actual viewport width.
++    // Reapplying the unbounded preferred width here would include the vertical
++    // scrollbar and crop the last card in layer-backed scrolling.
+     grid_ = scroll_->SetContents(std::make_unique<Grid>());
+     if (!create_instance_.is_null())
+       AddCreateCard();
+     footer_ = AddChildView(std::make_unique<ShortcutHud>(CanReturnToBrowser()));
+ 
+     view_observation_.Observe(browser_view);
++    widget_observation_.Observe(browser_view->GetWidget());
+     browser_observation_.Observe(GlobalBrowserCollection::GetInstance());
+     // Attaching the native overlay is lightweight. Browser enumeration and
+     // compositor requests start in the next task, after its first layout.
+@@ -902,6 +1041,18 @@
+     return HTCLIENT;
+   }
+ 
++  void OnWidgetVisibilityChanged(views::Widget*, bool visible) override {
++    // Default keeps its overview mounted while the native window is hidden.
++    // Do not leave thumbnail subscriptions or HiddenButPainting captures alive
++    // merely because this child View's own visible bit remains true.
++    for (const auto& [id, card] : cards_)
++      card->SetPreviewsActive(visible && GetVisible() && card->GetVisible());
++  }
++  void OnWidgetDestroying(views::Widget*) override {
++    widget_observation_.Reset();
++    for (const auto& [id, card] : cards_)
++      card->SetPreviewsActive(false);
++  }
+   void OnViewBoundsChanged(views::View* observed_view) override {
+     if (observed_view == browser_view_ && GetVisible())
+       SetBoundsRect(observed_view->GetLocalBounds());
+@@ -995,6 +1146,33 @@
+                 return;
+               auto browser_view = overview->browser_view_->GetAsWeakPtr();
+               const bool keep_home = !overview->CanReturnToBrowser();
++              if (!instance_id.empty()) {
++                BrowserWindowInterface* selected = nullptr;
++                GlobalBrowserCollection::GetInstance()->ForEach(
++                    [&](BrowserWindowInterface* browser) {
++                      const auto& config = content::panda::GetSpaceConfig(
++                          browser->GetProfile()->GetPath());
++                      if (!config.enabled || config.instance_id != instance_id)
++                        return true;
++                      if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++                        selected = browser;
++                        return false;
++                      }
++                      if (!selected && browser->GetType() ==
++                                           BrowserWindowInterface::TYPE_POPUP)
++                        selected = browser;
++                      return true;
++                    },
++                    BrowserCollection::Order::kCreation);
++                // Select this instance directly. A missing/stale card leaves
++                // the overview usable; there is no previous-instance stack.
++                if (!selected || !PandaSelectSpaceBrowser(selected)) {
++                  overview->closing_ = false;
++                  return;
++                }
++                if (!overview)
++                  return;
++              }
+               if (!keep_home) {
+                 if (instance_id.empty() && create_instance.is_null() &&
+                     overview->focus_tracker_) {
+@@ -1015,25 +1193,8 @@
+                 create_instance.Run();
+                 return;
+               }
+-              if (!instance_id.empty()) {
+-                GlobalBrowserCollection::GetInstance()->ForEach(
+-                    [&](BrowserWindowInterface* browser) {
+-                      const auto& config = content::panda::GetSpaceConfig(
+-                          browser->GetProfile()->GetPath());
+-                      if (config.enabled && config.instance_id == instance_id &&
+-                          (browser->GetType() ==
+-                               BrowserWindowInterface::TYPE_NORMAL ||
+-                           browser->GetType() ==
+-                               BrowserWindowInterface::TYPE_POPUP)) {
+-                        browser->GetWindow()->Activate();
+-                        return false;
+-                      }
+-                      return true;
+-                    },
+-                    BrowserCollection::Order::kActivation);
+-              } else if (browser_view && !keep_home) {
++              if (instance_id.empty() && browser_view && !keep_home)
+                 browser_view->RestoreFocus();
+-              }
+             },
+             weak_factory_.GetWeakPtr(), std::move(instance_id),
+             std::move(create_instance)));
+@@ -1068,7 +1229,8 @@
+                             searchable.find(search_text_) != std::string::npos);
+       if (card->GetVisible() != visible)
+         card->SetVisible(visible);
+-      card->SetPreviewsActive(GetVisible() && visible);
++      card->SetPreviewsActive(GetVisible() && visible && GetWidget() &&
++                               GetWidget()->IsVisible());
+       visible_count += visible;
+     }
+     const bool can_create =
+@@ -1138,6 +1300,8 @@
+                                : kBlue;
+           if (auto* contents = model->GetActiveWebContents())
+             instance.contents = contents->GetWeakPtr();
++          if (auto* owner = BrowserView::GetBrowserViewForBrowser(browser))
++            instance.owner = owner->GetAsWeakPtr();
+           snapshot.push_back(std::move(instance));
+           return true;
+         },
+@@ -1280,6 +1444,8 @@
+   bool refresh_pending_ = false;
+   bool metadata_dirty_ = true;
+   std::unique_ptr<views::ExternalFocusTracker> focus_tracker_;
++  base::ScopedObservation<views::Widget, views::WidgetObserver>
++      widget_observation_{this};
+   base::ScopedObservation<views::View, views::ViewObserver> view_observation_{
+       this};
+   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
+diff --git a/chrome/browser/ui/views/frame/panda_space_window_display.h b/chrome/browser/ui/views/frame/panda_space_window_display.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/panda_space_window_display.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 PandaBrowser contributors. BSD-3-Clause; see LICENSE.
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_WINDOW_DISPLAY_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_WINDOW_DISPLAY_H_
++
++#include "build/build_config.h"
++
++class BrowserWindowInterface;
++
++// Explicit native presentation, independent of Chromium activation history.
++// A background environment launch does not select or activate its window.
++#if BUILDFLAG(IS_MAC)
++#include "base/functional/callback_helpers.h"
++#include "ui/gfx/native_ui_types.h"
++
++// A one-off copy may draw from a hidden native Widget without ordering it.
++base::ScopedClosureRunner PandaAcquireSpaceCompositorForCapture(
++    gfx::NativeWindow window, gfx::NativeWindow fallback_window);
++bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser);
++BrowserWindowInterface* PandaGetSelectedSpaceBrowser();
++#else
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "ui/base/base_window.h"
++
++// Preserve native non-macOS selection without introducing a history stack.
++inline bool PandaSelectSpaceBrowser(BrowserWindowInterface* browser) {
++  if (!browser || !browser->GetWindow())
++    return false;
++  browser->GetWindow()->Activate();
++  return true;
++}
++inline BrowserWindowInterface* PandaGetSelectedSpaceBrowser() {
++  BrowserWindowInterface* selected = nullptr;
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetWindow() && browser->GetWindow()->IsVisible() &&
++            browser->GetWindow()->IsActive()) {
++          selected = browser;
++          return false;
++        }
++        return true;
++      },
++      BrowserCollection::Order::kCreation);
++  return selected;
++}
++#endif
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_PANDA_SPACE_WINDOW_DISPLAY_H_
+diff --git a/ui/views/cocoa/native_widget_mac_ns_window_host.h b/ui/views/cocoa/native_widget_mac_ns_window_host.h
+--- a/ui/views/cocoa/native_widget_mac_ns_window_host.h
++++ b/ui/views/cocoa/native_widget_mac_ns_window_host.h
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_host_helper.h"
+ #include "components/remote_cocoa/app_shim/ns_view_ids.h"
+@@ -197,6 +198,11 @@
+   // Initialize the ui::Compositor and ui::Layer.
+   void CreateCompositor(const Widget::InitParams& params);
+ 
++  // Allows a hidden native widget's compositor to produce frames until the
++  // returned scope is released. Acquire and release on the UI sequence. This
++  // does not show the NSWindow, activate it, or change Widget/page visibility.
++  base::ScopedClosureRunner AcquireCompositorForCapture();
++
+   // Set the window's title, returning true if the title has changed.
+   bool SetWindowTitle(const std::u16string& title);
+ 
+@@ -295,6 +301,7 @@
+ 
+   void UpdateCompositorProperties();
+   void DestroyCompositor();
++  void ReleaseCompositorForCapture();
+ 
+   // Sort |attached_native_view_host_views_| by the order in which their
+   // NSViews should appear as subviews. This does a recursive pre-order
+@@ -570,6 +577,8 @@
+   std::list<NativeWidgetMacEventMonitor*> event_monitors_;
+ 
+   std::unique_ptr<ui::RecyclableCompositorMac> compositor_;
++  // Outstanding capture scopes may keep compositing while is_visible_ is false.
++  int background_capture_count_ = 0;
+   std::unique_ptr<remote_cocoa::ScopedCGWindowID> scoped_cg_window_id_;
+ 
+   // Properties used by Set/GetNativeWindowProperty.
+diff --git a/ui/views/cocoa/native_widget_mac_ns_window_host.mm b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+--- a/ui/views/cocoa/native_widget_mac_ns_window_host.mm
++++ b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+@@ -11,6 +11,7 @@
+ 
+ #include "base/apple/foundation_util.h"
+ #include "base/base64.h"
++#include "base/check_op.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/json/json_writer.h"
+@@ -412,6 +413,9 @@
+ }
+ 
+ NativeWidgetMacNSWindowHost::~NativeWidgetMacNSWindowHost() {
++  // Capture scopes can outlive the Widget or be released while native/layer
++  // teardown notifies observers. Their weak release closures must no-op then.
++  weak_factory_.InvalidateWeakPtrs();
+   DCHECK(children_.empty());
+   native_window_mapping_.reset();
+   if (application_host_) {
+@@ -756,12 +760,12 @@
+   compositor_->compositor()->SetRootLayer(layer());
+ 
+   // The compositor is locked (prevented from producing frames) until the widget
+-  // is made visible unless the window was created in headless mode in which
+-  // case it will never become visible but we want its compositor to produce
+-  // frames for screenshooting and screencasting.
++  // is made visible or a capture scope needs frames. A headless window will
++  // never become visible but must also produce screenshot/screencast frames.
+   UpdateCompositorProperties();
+-  layer()->SetVisible(is_visible_);
+-  if (is_visible_ || display::Screen::Get()->IsHeadless()) {
++  const bool can_composite = is_visible_ || background_capture_count_ > 0;
++  layer()->SetVisible(can_composite);
++  if (can_composite || display::Screen::Get()->IsHeadless()) {
+     compositor_->Unsuspend();
+   }
+ 
+@@ -781,6 +785,37 @@
+       base::BindOnce(lambda, base::Unretained(this)));
+ }
+ 
++base::ScopedClosureRunner
++NativeWidgetMacNSWindowHost::AcquireCompositorForCapture() {
++  // Headless hosts already keep their compositor unsuspended. Do not acquire
++  // a scope whose release could suspend that existing headless baseline.
++  if (display::Screen::Get()->IsHeadless())
++    return {};
++  Widget* widget = GetWidget();
++  if (!widget || widget->IsClosed())
++    return {};
++  ++background_capture_count_;
++  if (background_capture_count_ == 1 && !is_visible_ && compositor_ && layer()) {
++    layer()->SetVisible(true);
++    compositor_->Unsuspend();
++    layer()->SchedulePaint(layer()->bounds());
++  }
++  return base::ScopedClosureRunner(base::BindOnce(
++      &NativeWidgetMacNSWindowHost::ReleaseCompositorForCapture,
++      weak_factory_.GetWeakPtr()));
++}
++
++void NativeWidgetMacNSWindowHost::ReleaseCompositorForCapture() {
++  DCHECK_GT(background_capture_count_, 0);
++  --background_capture_count_;
++  if (display::Screen::Get()->IsHeadless())
++    return;
++  if (background_capture_count_ == 0 && !is_visible_ && compositor_ && layer()) {
++    layer()->SetVisible(false);
++    compositor_->Suspend();
++  }
++}
++
+ void NativeWidgetMacNSWindowHost::UpdateCompositorProperties() {
+   if (!compositor_) {
+     return;
+@@ -1179,8 +1214,9 @@
+   const bool was_visible_on_screen = IsVisibleOnScreen();
+   is_visible_ = window_visible;
+   if (compositor_) {
+-    layer()->SetVisible(window_visible);
+-    if (window_visible) {
++    const bool can_composite = is_visible_ || background_capture_count_ > 0;
++    layer()->SetVisible(can_composite);
++    if (can_composite) {
+       compositor_->Unsuspend();
+       layer()->SchedulePaint(layer()->bounds());
+     } else {

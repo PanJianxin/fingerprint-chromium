@@ -1,5 +1,7 @@
 # fingerprint-chromium
 
+> **Panda 内核**以 Chromium **148.0.7778.215** 为构建基线。请参阅 [Panda 构建说明](panda/README.md)和[原生 Space 说明](panda/space/README.md)。下方下载链接指向上游发行版，不含 Panda 补丁。
+
 *一个基于`Ungoogled Chromium`的指纹浏览器*
 
 > ⚠️ **提示**：本项目**没有技术支持**，请不要联系我。任何主动联系你要你打钱的都是**骗子**，切勿上当。

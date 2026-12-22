@@ -1,0 +1,36 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -406,6 +406,7 @@
+ #include "services/network/public/mojom/network_service.mojom.h"
+ #include "services/network/public/mojom/url_loader_factory.mojom.h"
+ #include "services/network/public/mojom/web_transport.mojom.h"
++#include "services/screen_ai/buildflags/buildflags.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/loader/url_loader_throttle.h"
+ #include "third_party/blink/public/common/mime_util/mime_util.h"
+@@ -540,7 +541,9 @@
+ #include "chrome/browser/new_tab_page/new_tab_page_util.h"
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
+ #include "chrome/browser/printing/print_preview_dialog_controller.h"
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+ #include "chrome/browser/screen_ai/screen_ai_install_state.h"
++#endif
+ #include "chrome/browser/search/instant_service.h"
+ #include "chrome/browser/search/instant_service_factory.h"
+ #include "chrome/browser/themes/theme_service.h"
+@@ -8133,6 +8136,7 @@
+                                    soda_language_pack_path.value()));
+     return true;
+   }
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+   if (sandbox_type == sandbox::mojom::Sandbox::kScreenAI) {
+     // ScreenAI service needs read access to ScreenAI component binary path to
+     // load it.
+@@ -8147,6 +8151,7 @@
+         sandbox::policy::kParamScreenAiComponentPath,
+         screen_ai_binary_path.value());
+   }
++#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+   if (sandbox_type == sandbox::mojom::Sandbox::kOnDeviceTranslation) {
+     auto translatekit_binary_path =
+         on_device_translation::ComponentManager::GetInstance()

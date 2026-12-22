@@ -1,5 +1,7 @@
 # fingerprint-chromium
 
+> **Panda kernel** — This fork builds Chromium **148.0.7778.215**. See the [Panda build guide](panda/README.md) and [native Space notes](panda/space/README.md). The downloads below are upstream releases and do not include the Panda patches.
+
 [中文文档](README-ZH.md)
 
 *A fingerprint browser based on `Ungoogled Chromium`.*

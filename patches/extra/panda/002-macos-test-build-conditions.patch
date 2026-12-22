@@ -1,0 +1,25 @@
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -7853,8 +7853,6 @@
+       "//chrome/browser/apps/app_shim",
+       "//chrome/browser/renderer_host:history_swiper",
+       "//chrome/common/notifications",
+-      "//chrome/common/safe_browsing:archive_analyzer_results",
+-      "//chrome/common/safe_browsing:disk_image_type_sniffer_mac",
+       "//chrome/services/mac_notifications:unit_tests",
+       "//chrome/services/mac_notifications/public/mojom",
+       "//chrome/utility/safe_browsing",
+@@ -7864,6 +7862,13 @@
+       "//media/capture:test_support",
+       "//ui/events/devices:test_support",
+     ]
++
++    if (safe_browsing_mode != 0) {
++      deps += [
++        "//chrome/common/safe_browsing:archive_analyzer_results",
++        "//chrome/common/safe_browsing:disk_image_type_sniffer_mac",
++      ]
++    }
+ 
+     # The test fetches resources which means Mac need the app bundle to exist
+     # on disk so it can pull from it.

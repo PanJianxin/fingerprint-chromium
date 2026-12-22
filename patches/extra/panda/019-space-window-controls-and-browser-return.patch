@@ -1,0 +1,255 @@
+diff --git a/chrome/browser/ui/views/frame/panda_space_overview.h b/chrome/browser/ui/views/frame/panda_space_overview.h
+--- a/chrome/browser/ui/views/frame/panda_space_overview.h
++++ b/chrome/browser/ui/views/frame/panda_space_overview.h
+@@ -38,6 +38,9 @@
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_tab_helper.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/browser_frame_view.h"
++#include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
+ #include "chrome/browser/ui/views/frame/panda_space_window_display.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+@@ -48,6 +51,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkPoint.h"
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/base_window.h"
+@@ -60,7 +64,9 @@
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/geometry/size_conversions.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -81,6 +87,8 @@
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
+ #include "ui/views/view_observer.h"
++#include "ui/views/view_targeter.h"
++#include "ui/views/view_targeter_delegate.h"
+ #include "ui/views/view_shadow.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
+@@ -355,7 +363,7 @@
+  public:
+   METADATA_HEADER(ShortcutHud, views::View)
+  public:
+-  explicit ShortcutHud(bool can_return) : can_return_(can_return) {
++  ShortcutHud() {
+     SetCanProcessEventsWithinSubtree(false);
+     GetViewAccessibility().SetIsInvisible(true);
+   }
+@@ -384,12 +392,11 @@
+ #endif
+         gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
+     canvas->DrawStringRectWithFlags(
+-        can_return_ ? u"切换实例 · Esc 返回浏览" : u"切换实例 · 选择后开始浏览",
++        u"切换实例 · Esc 返回浏览",
+         OverviewFont(13), kMuted,
+         gfx::Rect(67, 0, std::max(0, width() - 78), height()),
+         gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
+   }
+-  const bool can_return_;
+ };
+ BEGIN_METADATA(ShortcutHud)
+ END_METADATA
+@@ -892,7 +899,8 @@
+                  public views::WidgetObserver,
+                  public views::TextfieldController,
+                  public BrowserCollectionObserver,
+-                 public TabStripModelObserver {
++                 public TabStripModelObserver,
++                 public views::ViewTargeterDelegate {
+  public:
+   METADATA_HEADER(Overview, views::AccessiblePaneView)
+  public:
+@@ -900,9 +908,11 @@
+                     CreateInstanceCallback create_instance)
+       : browser_view_(browser_view),
+         create_instance_(std::move(create_instance)) {
+-    SetBackground(views::CreateSolidBackground(kSurface));
++    // Keep Chromium's actual platform caption buttons visible and clickable.
++    // Both the paint and event region leave their native rectangle untouched.
++    SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
+     SetPaintToLayer();
+-    layer()->SetFillsBoundsOpaquely(true);
++    layer()->SetFillsBoundsOpaquely(false);
+     SetFocusBehavior(FocusBehavior::ALWAYS);
+     GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
+     GetViewAccessibility().SetName(u"空间总览");
+@@ -918,13 +928,12 @@
+     rule_->SetCanProcessEventsWithinSubtree(false);
+     return_ = AddChildView(views::CreateVectorImageButtonWithNativeTheme(
+         base::BindRepeating(&Overview::QueueClose, weak_factory_.GetWeakPtr()),
+-        kSavedTabGroupBarEverythingIcon, 20));
++        vector_icons::kArrowBackIcon, 20));
+     return_->SetTooltipText(u"返回浏览（Esc）");
+     // Direct mouse/AX focus removes AccessiblePaneView's temporary shortcuts.
+     // The return button owns a separate View-managed Esc registration, which
+     // stays available while the overview is drawn and needs no manual removal.
+     return_->AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
+-    return_->SetVisible(CanReturnToBrowser());
+ 
+     filter_scroll_ = AddChildView(std::make_unique<views::ScrollView>());
+     ConfigureScroll(filter_scroll_);
+@@ -977,7 +986,7 @@
+     grid_ = scroll_->SetContents(std::make_unique<Grid>());
+     if (!create_instance_.is_null())
+       AddCreateCard();
+-    footer_ = AddChildView(std::make_unique<ShortcutHud>(CanReturnToBrowser()));
++    footer_ = AddChildView(std::make_unique<ShortcutHud>());
+ 
+     view_observation_.Observe(browser_view);
+     widget_observation_.Observe(browser_view->GetWidget());
+@@ -1031,8 +1040,6 @@
+     views::AccessiblePaneView::SetVisible(visible);
+   }
+   void QueueClose() {
+-    if (!CanReturnToBrowser())
+-      return;
+     QueueAction(std::string(), base::RepeatingClosure());
+   }
+   void RefreshMetadata() {
+@@ -1055,6 +1062,8 @@
+   int HitTest(const gfx::Point& point) const {
+     if (!GetVisible())
+       return HTNOWHERE;
++    if (NativeCaptionBounds().Contains(point))
++      return HTNOWHERE;
+     if (point.y() >= 0 && point.y() < 52 && point.x() >= 120 &&
+         !(return_->GetVisible() && return_->bounds().Contains(point))) {
+       return HTCAPTION;
+@@ -1111,10 +1120,24 @@
+     scroll->SetDrawOverflowIndicator(false);
+     scroll->SetFocusBehavior(FocusBehavior::NEVER);
+   }
+-  bool CanReturnToBrowser() const {
+-    return content::panda::GetSpaceConfig(
+-               browser_view_->browser()->profile()->GetPath())
+-        .enabled;
++  gfx::Rect NativeCaptionBounds() const {
++    auto* frame = browser_view_->browser_widget()->GetFrameView();
++    if (!frame || browser_view_->IsFullscreen())
++      return gfx::Rect();
++    const auto params = frame->GetBrowserLayoutParams();
++    const bool leading = frame->CaptionButtonsOnLeadingEdge();
++    const auto& exclusion = leading ? params.leading_exclusion
++                                    : params.trailing_exclusion;
++    const auto size = gfx::ToCeiledSize(exclusion.content);
++    const auto& client = params.visual_client_area;
++    const gfx::Rect caption(leading ? client.x() : client.right() - size.width(),
++                            client.y(), size.width(), size.height());
++    return views::View::ConvertRectToTarget(frame, this, caption);
++  }
++  bool DoesIntersectRect(const views::View* target,
++                         const gfx::Rect& rect) const override {
++    return !NativeCaptionBounds().Contains(rect) &&
++           views::ViewTargeterDelegate::DoesIntersectRect(target, rect);
+   }
+   views::View* GetDefaultFocusableChild() override { return search_; }
+   void RemovedFromWidget() override {
+@@ -1166,7 +1189,6 @@
+               if (!overview)
+                 return;
+               auto browser_view = overview->browser_view_->GetAsWeakPtr();
+-              const bool keep_home = !overview->CanReturnToBrowser();
+               if (!instance_id.empty()) {
+                 BrowserWindowInterface* selected = nullptr;
+                 GlobalBrowserCollection::GetInstance()->ForEach(
+@@ -1194,27 +1216,18 @@
+                 if (!overview)
+                   return;
+               }
+-              if (!keep_home) {
+-                if (instance_id.empty() && create_instance.is_null() &&
+-                    overview->focus_tracker_) {
+-                  overview->focus_tracker_->FocusLastFocusedExternalView();
+-                }
+-                overview->HideOverview();
+-              } else {
+-                // Default is a background host, never an unproxied browsing
+-                // fallback. Its overview stays over the page after switching.
+-                // Unlike SetVisible(false), RemovePaneFocus is not idempotent.
+-                // Mouse focus changes may already have unregistered this pane.
+-                if (overview->pane_has_focus())
+-                  overview->RemovePaneFocus();
+-                overview->focus_tracker_.reset();
+-                overview->closing_ = false;
++              if (instance_id.empty() && create_instance.is_null() &&
++                  overview->focus_tracker_) {
++                overview->focus_tracker_->FocusLastFocusedExternalView();
+               }
++              // Returning from Default is an explicit human action. It reveals
++              // its ordinary native browser, even when no managed instance exists.
++              overview->HideOverview();
+               if (!create_instance.is_null()) {
+                 create_instance.Run();
+                 return;
+               }
+-              if (instance_id.empty() && browser_view && !keep_home)
++              if (instance_id.empty() && browser_view)
+                 browser_view->RestoreFocus();
+             },
+             weak_factory_.GetWeakPtr(), std::move(instance_id),
+@@ -1399,6 +1412,11 @@
+     ApplyFilter();
+   }
+   void OnPaint(gfx::Canvas* canvas) override {
++    gfx::ScopedCanvas scoped_canvas(canvas);
++    const auto native_caption = NativeCaptionBounds();
++    if (!native_caption.IsEmpty())
++      canvas->sk_canvas()->clipRect(gfx::RectToSkRect(native_caption),
++                                    SkClipOp::kDifference);
+     cc::PaintFlags flags;
+     const SkPoint points[] = {{0, 0}, {0, static_cast<SkScalar>(height())}};
+     const SkColor4f colors[] = {
+@@ -1414,7 +1432,12 @@
+     const int margin = width() >= 900 ? 44 : 24;
+     title_->SetBounds(std::max(120, width() / 2 - 160), 0,
+                       std::max(0, std::min(320, width() - 240)), 52);
+-    return_->SetBounds(std::max(0, width() - 52), 10, 32, 32);
++    const auto native_caption = NativeCaptionBounds();
++    const int return_x = !native_caption.IsEmpty() &&
++                                 native_caption.CenterPoint().x() > width() / 2
++                             ? native_caption.x() - 48
++                             : width() - 52;
++    return_->SetBounds(std::max(0, return_x), 10, 32, 32);
+     rule_->SetBounds(0, 52, width(), 1);
+     const bool compact = width() < 700;
+     const int search_width = compact ? width() - 2 * margin : 272;
+@@ -1440,7 +1463,7 @@
+                        scroll_height);
+     empty_->SetBounds(margin, grid_y + 68, std::max(0, width() - 2 * margin),
+                       24);
+-    const int footer_width = CanReturnToBrowser() ? 244 : 268;
++    const int footer_width = 244;
+     footer_->SetBounds((width() - footer_width) / 2, std::max(0, height() - 72),
+                        footer_width, 48);
+     LayoutSuperclass<views::AccessiblePaneView>(this);
+diff --git a/chrome/browser/ui/views/frame/panda_space_controls.h b/chrome/browser/ui/views/frame/panda_space_controls.h
+--- a/chrome/browser/ui/views/frame/panda_space_controls.h
++++ b/chrome/browser/ui/views/frame/panda_space_controls.h
+@@ -101,6 +101,7 @@
+       auto* ip = AddChildView(std::make_unique<views::Label>(base::UTF8ToUTF16(
+           config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip)));
+       ip_label_ = ip;
++      ip->SetVisible(config.enabled);
+       ip->SetEnabledColor(SkColorSetRGB(104, 114, 130));
+       ip->SetElideBehavior(gfx::ELIDE_TAIL);
+       layout->SetFlexForView(ip, 1);
+@@ -131,6 +132,7 @@
+     RememberIdentity(config);
+     identity_label_->SetText(
+         base::UTF8ToUTF16(config.enabled ? config.name : "空间总览"));
++    ip_label_->SetVisible(config.enabled);
+     ip_label_->SetText(base::UTF8ToUTF16(
+         config.exit_ip.empty() ? "检测出口 IP…" : config.exit_ip));
+     SetTooltipText(base::UTF8ToUTF16(config.template_name + "\n" + config.name +

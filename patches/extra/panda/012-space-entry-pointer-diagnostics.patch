@@ -1,0 +1,241 @@
+diff --git a/chrome/browser/ui/views/frame/panda_space_controls.h b/chrome/browser/ui/views/frame/panda_space_controls.h
+--- a/chrome/browser/ui/views/frame/panda_space_controls.h
++++ b/chrome/browser/ui/views/frame/panda_space_controls.h
+@@ -4,6 +4,7 @@
+ 
+ #include <cmath>
+ #include <string_view>
++#include "base/auto_reset.h"
+ #include "base/command_line.h"
+ #include "base/no_destructor.h"
+ #include "base/time/time.h"
+@@ -13,6 +14,7 @@
+ #include "components/vector_icons/vector_icons.h"
+ #include "components/zoom/zoom_controller.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
++#include "ui/accessibility/ax_action_data.h"
+ #include "ui/base/hit_test.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/compositor.h"
+@@ -52,6 +54,14 @@
+     Emit("createInstanceRequested",
+          base::DictValue().Set("templateId", template_id));
+   });
++}
++
++// AX's default action constructs MouseEvents without the synthesized flag.
++// Track the synchronous target independently of object lifetime, so this scope
++// is safe even when an accessibility callback changes the native view tree.
++inline const void*& AxDefaultActionTarget() {
++  static thread_local const void* target = nullptr;
++  return target;
+ }
+ 
+ class Control : public views::Button {
+@@ -136,6 +146,14 @@
+     Invoked(accelerator.ToKeyEvent());
+     return true;
+   }
++  bool HandleAccessibleAction(const ui::AXActionData& action_data) override {
++    if (!DiagnosticsEnabled() ||
++        action_data.action != ax::mojom::Action::kDoDefault)
++      return views::Button::HandleAccessibleAction(action_data);
++    base::AutoReset<const void*> default_action_scope(&AxDefaultActionTarget(),
++                                                      this);
++    return views::Button::HandleAccessibleAction(action_data);
++  }
+   bool OnMousePressed(const ui::MouseEvent& event) override {
+     if (DiagnosticsEnabled()) {
+       ++press_count_;
+@@ -151,8 +169,23 @@
+     }
+     views::Button::OnMouseReleased(event);
+   }
++  void OnMouseCaptureLost() override {
++    if (DiagnosticsEnabled()) {
++      auto params = DiagnosticCounts();
++      // No ui::Event accompanies this notification. Do not invent native or
++      // synthesized provenance for it.
++      params.Set("source", "other");
++      EmitUiTrace("mouseCaptureLost", std::move(params));
++    }
++    views::Button::OnMouseCaptureLost();
++  }
+ 
+  private:
++  void OnClickCanceled(const ui::Event& event) override {
++    if (DiagnosticsEnabled())
++      TraceInput("clickCanceled", event);
++    views::Button::OnClickCanceled(event);
++  }
+   void RememberIdentity(const content::panda::SpaceConfig& config) {
+     identity_enabled_ = config.enabled;
+     identity_name_ = config.name;
+@@ -160,11 +193,17 @@
+     identity_ip_ = config.exit_ip;
+   }
+   base::DictValue DiagnosticCounts() const {
++    const gfx::Rect bounds = GetWidget() ? GetBoundsInScreen() : gfx::Rect();
+     return base::DictValue()
+         .Set("windowId", browser_view_->browser()->GetSessionID().id())
+         .Set("pressCount", press_count_)
+         .Set("releaseCount", release_count_)
+-        .Set("callbackCount", callback_count_);
++        .Set("callbackCount", callback_count_)
++        .Set("axDefaultAction", AxDefaultActionTarget() == this)
++        .Set("screenX", bounds.x())
++        .Set("screenY", bounds.y())
++        .Set("screenWidth", bounds.width())
++        .Set("screenHeight", bounds.height());
+   }
+   void TraceInput(std::string_view stage, const ui::Event& event) {
+     auto params = DiagnosticCounts();
+@@ -172,6 +211,13 @@
+                          : event.IsKeyEvent() ? "keyboard"
+                                               : "other");
+     params.Set("synthesized", event.IsSynthesized());
++    params.Set("hasNativeEvent", event.HasNativeEvent());
++    if (event.IsLocatedEvent()) {
++      const gfx::Point point = event.AsLocatedEvent()->location();
++      params.Set("localX", point.x());
++      params.Set("localY", point.y());
++      params.Set("hitTest", HitTestPoint(point));
++    }
+     params.Set("eventTimeTicksMs",
+                event.time_stamp().since_origin().InMillisecondsF());
+     if (!event.time_stamp().is_null())
+diff --git a/ui/views/cocoa/native_widget_mac_ns_window_host.mm b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+--- a/ui/views/cocoa/native_widget_mac_ns_window_host.mm
++++ b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+@@ -5,16 +5,20 @@
+ #include "ui/views/cocoa/native_widget_mac_ns_window_host.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <tuple>
+ #include <utility>
+ 
+ #include "base/apple/foundation_util.h"
+ #include "base/base64.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/json/json_writer.h"
+ #include "base/no_destructor.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/time/time.h"
++#include "base/values.h"
+ #include "components/remote_cocoa/app_shim/immersive_mode_delegate_mac.h"
+ #include "components/remote_cocoa/app_shim/mouse_capture.h"
+ #include "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
+@@ -71,6 +75,82 @@
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ bool g_move_windows_to_original_spaces_upon_restoration = false;
++
++// Bounded, opt-in metadata only. This records native routing before Control is
++// reached; never serialize page content, titles, URLs or environment settings.
++void TracePandaSpaceHost(const char* stage,
++                         views::View* root,
++                         NSWindow* window,
++                         uint64_t bridge_id,
++                         const gfx::Point& point,
++                         int component,
++                         const ui::Event* event = nullptr) {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "panda-native-space-diagnostics") ||
++      !root)
++    return;
++  const bool is_event = event != nullptr;
++  static size_t hit_count = 0;
++  static size_t event_count = 0;
++  size_t& count = is_event ? event_count : hit_count;
++  if (count >= 512)
++    return;
++  ++count;
++  auto* target = root->GetEventHandlerForPoint(point);
++  auto* space = root->GetViewByID(0x504102);
++  gfx::Point screen(point);
++  views::View::ConvertPointToScreen(root, &screen);
++  base::DictValue data;
++  data.Set("stage", stage);
++  data.Set("sample", static_cast<int>(count));
++  data.Set("coordinateSpace", "viewsDIP");
++  data.Set("timeTicksMs",
++           base::TimeTicks::Now().since_origin().InMillisecondsF());
++  data.Set("bridgeId", static_cast<double>(bridge_id));
++  data.Set("windowNumber", window ? static_cast<int>(window.windowNumber) : 0);
++  NSWindow* selected = window.tabGroup.selectedWindow;
++  data.Set("selectedWindowNumber",
++           selected ? static_cast<int>(selected.windowNumber) : 0);
++  data.Set("keyWindow", window ? static_cast<bool>(window.isKeyWindow) : false);
++  data.Set("localX", point.x());
++  data.Set("localY", point.y());
++  data.Set("screenX", screen.x());
++  data.Set("screenY", screen.y());
++  data.Set("component", component);
++  data.Set("targetClass",
++           target ? std::string(target->GetClassName()) : std::string());
++  data.Set("targetId", target ? target->GetID() : 0);
++  data.Set("spacePresent", space != nullptr);
++  if (space) {
++    gfx::Point origin;
++    views::View::ConvertPointToTarget(space, root, &origin);
++    gfx::Point local(point);
++    views::View::ConvertPointToTarget(root, space, &local);
++    const gfx::Rect bounds = space->GetBoundsInScreen();
++    base::DictValue space_bounds;
++    space_bounds.Set("localX", origin.x());
++    space_bounds.Set("localY", origin.y());
++    space_bounds.Set("screenX", bounds.x());
++    space_bounds.Set("screenY", bounds.y());
++    space_bounds.Set("width", bounds.width());
++    space_bounds.Set("height", bounds.height());
++    space_bounds.Set("visible", space->GetVisible());
++    space_bounds.Set("drawn", space->IsDrawn());
++    space_bounds.Set("enabled", space->GetEnabledInViewsSubtree());
++    space_bounds.Set("events", space->GetCanProcessEventsWithinSubtree());
++    space_bounds.Set("hitTest", space->HitTestPoint(local));
++    data.Set("spaceBounds", std::move(space_bounds));
++  }
++  if (event) {
++    data.Set("eventType", static_cast<int>(event->type()));
++    data.Set("hasNativeEvent", event->HasNativeEvent());
++    data.Set("synthesized", event->IsSynthesized());
++  }
++  std::string json;
++  if (base::JSONWriter::Write(base::Value(std::move(data)), &json) &&
++      json.size() <= 4096)
++    std::fprintf(stderr, "PANDA_SPACE_HOST %s\n", json.c_str());
++}
+ 
+ // Dummy implementation of the BridgedNativeWidgetHost interface. This structure
+ // exists to work around a bug wherein synchronous mojo calls to an associated
+@@ -1147,6 +1227,18 @@
+     return;
+   }
+   ui::MouseEvent* mouse_event = event->AsMouseEvent();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "panda-native-space-diagnostics") &&
++      (event->type() == ui::EventType::kMousePressed ||
++       event->type() == ui::EventType::kMouseReleased)) {
++    TracePandaSpaceHost(
++        event->type() == ui::EventType::kMousePressed ? "mousePressed"
++                                                      : "mouseReleased",
++        root_view_.get(), GetInProcessNSWindow(), widget_id_,
++        mouse_event->location(),
++        root_view_->GetWidget()->GetNonClientComponent(mouse_event->location()),
++        event.get());
++  }
+   if (scoped_cg_window_id_) {
+     scoped_cg_window_id_->OnMouseMoved(mouse_event->location_f(),
+                                        window_bounds_in_screen_.size());
+@@ -1281,6 +1373,8 @@
+   }
+   int component =
+       root_view_->GetWidget()->GetNonClientComponent(location_in_content);
++  TracePandaSpaceHost("hitTest", root_view_.get(), GetInProcessNSWindow(),
++                      widget_id_, location_in_content, component);
+   if (component == HTCAPTION) {
+     *hit_test_result = remote_cocoa::mojom::HitTestResult::kDraggableBackground;
+     return true;

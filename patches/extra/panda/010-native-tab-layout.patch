@@ -1,0 +1,39 @@
+diff --git a/chrome/browser/ui/views/tabs/tab_style_views.cc b/chrome/browser/ui/views/tabs/tab_style_views.cc
+--- a/chrome/browser/ui/views/tabs/tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/tab_style_views.cc
+@@ -3,7 +3,6 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/tabs/tab_style_views.h"
+-#include "base/command_line.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -221,26 +220,7 @@
+                                    tab_style()->GetSeparatorSize().width()) *
+                                   scale;
+ 
+-  // The native Space switch also covers transient tab controllers and the
+-  // background host, before a Browser/Profile mapping is available. The pill
+-  // radius is half its actual height, not Chromium's small top-corner radius.
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch("panda-native-space") &&
+-      path_type != TabStyle::PathType::kHitTest) {
+-    gfx::RectF capsule = aligned_bounds;
+-    capsule.Inset(gfx::InsetsF::TLBR(3 * scale, 4 * scale,
+-                                    4 * scale, 4 * scale));
+-    const float radius = std::max(0.0f, capsule.height() / 2);
+-    SkPathBuilder path;
+-    path.addRRect(SkRRect::MakeRectXY(gfx::RectFToSkRect(capsule), radius, radius));
+-    gfx::PointF origin(tab()->origin());
+-    origin.Scale(scale);
+-    path.offset(-origin.x(), -origin.y());
+-    if (flags.render_units == TabStyle::RenderUnits::kDips && scale != 1.0f)
+-      path.transform(SkMatrix::Scale(1.0f / scale, 1.0f / scale));
+-    return path.detach();
+-  }
+-
+-  // Keep Chromium's native hit testing, drag, close and non-Space tab shapes.
++  // Selected, hover, and inactive tab fills are a detached squarcle tab.
+   if ((path_type == TabStyle::PathType::kFill &&
+        state != TabStyle::TabSelectionState::kActive) ||
+       path_type == TabStyle::PathType::kHighlight ||

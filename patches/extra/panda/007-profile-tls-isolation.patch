@@ -1,0 +1,364 @@
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -100,6 +100,7 @@
+ #include "services/network/public/mojom/cert_verifier_service.mojom.h"
+ #include "services/network/public/mojom/first_party_sets_access_delegate.mojom.h"
+ #include "services/network/public/mojom/network_context.mojom.h"
++#include "services/network/public/mojom/ssl_config.mojom.h"
+ #include "services/network/public/mojom/network_service.mojom.h"
+ #include "third_party/blink/public/common/features.h"
+ 
+@@ -1465,6 +1466,24 @@
+   proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
+   const auto& panda_config = content::panda::GetSpaceConfig(profile_->GetPath());
+   if (panda_config.enabled) {
++    // ConfigureDefaultNetworkContextParams has installed the shared SSL policy.
++    // Add this Profile's immutable override and send it through Mojo to the
++    // out-of-process Network Service. Empty is scoped too: another Profile's
++    // process switches must never supply its TLS fingerprint.
++    if (!network_context_params->initial_ssl_config) {
++      network_context_params->initial_ssl_config =
++          network::mojom::SSLConfig::New();
++    }
++    auto& ssl_config = *network_context_params->initial_ssl_config;
++    ssl_config.panda_tls_is_profile_scoped = true;
++    ssl_config.panda_tls_config.clear();
++    for (const auto [key, value] : panda_config.switches) {
++      constexpr std::string_view prefix = "panda-tls-";
++      if (key.starts_with(prefix) && value.is_string()) {
++        ssl_config.panda_tls_config.emplace(key.substr(prefix.size()),
++                                            value.GetString());
++      }
++    }
+     net::ProxyConfig proxy_config;
+     if (!panda_config.proxy_server.empty()) {
+       proxy_config.proxy_rules().ParseFromString(panda_config.proxy_server);
+diff --git a/net/socket/ssl_client_socket_impl.cc b/net/socket/ssl_client_socket_impl.cc
+--- a/net/socket/ssl_client_socket_impl.cc
++++ b/net/socket/ssl_client_socket_impl.cc
+@@ -858,7 +858,18 @@
+   }
+ 
+   SSL_set_permute_extensions(ssl_.get(), 1);
+-  if (!ApplyPandaTLSConfig(ssl_.get(), ReadPandaTLSConfig())) {
++  const auto& context_config = context_->config();
++  const PandaTLSConfig panda_tls_config =
++      context_config.panda_tls_is_profile_scoped
++          ? context_config.panda_tls_config
++          : ReadPandaTLSConfig();
++  // The process SSL_CTX may have an unscoped legacy override. Managed native
++  // Profiles reset the per-connection GREASE default before applying their own
++  // map. No SSL_CTX setting is changed while a Profile creates a socket.
++  const bool native_grease = context_config.panda_tls_is_profile_scoped ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("disable-grease-tls");
++  SSL_set_grease_enabled(ssl_.get(), native_grease);
++  if (!ApplyPandaTLSConfig(ssl_.get(), panda_tls_config)) {
+     LOG(ERROR) << "Invalid Panda TLS configuration";
+     return ERR_INVALID_ARGUMENT;
+   }
+diff --git a/net/ssl/panda_tls_config.h b/net/ssl/panda_tls_config.h
+--- a/net/ssl/panda_tls_config.h
++++ b/net/ssl/panda_tls_config.h
+@@ -61,6 +61,8 @@
+     const auto value = PandaTLSValue(config, key);
+     if (!value.empty() && value != "0" && value != "1") return false;
+   }
++  const auto grease = PandaTLSValue(config, "grease");
++  if (!grease.empty()) SSL_set_grease_enabled(ssl, grease == "1");
+   const auto preference = PandaTLSValue(config, "cipher-preference");
+   if (!preference.empty()) {
+     if (preference != "aes" && preference != "chacha") return false;
+diff --git a/net/ssl/ssl_config_service.h b/net/ssl/ssl_config_service.h
+--- a/net/ssl/ssl_config_service.h
++++ b/net/ssl/ssl_config_service.h
+@@ -5,7 +5,9 @@
+ #ifndef NET_SSL_SSL_CONFIG_SERVICE_H_
+ #define NET_SSL_SSL_CONFIG_SERVICE_H_
+ 
++#include <map>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ 
+@@ -73,6 +75,11 @@
+       const std::vector<std::vector<uint8_t>>&
+           server_advertised_trust_anchor_ids,
+       bool* used_mtc_fallback) const;
++
++  // Immutable managed-Profile TLS overrides. A scoped empty map deliberately
++  // uses Chromium defaults rather than inheriting process-wide Panda switches.
++  std::map<std::string, std::string> panda_tls_config;
++  bool panda_tls_is_profile_scoped = false;
+ 
+   // The minimum and maximum protocol versions that are enabled.
+   // (Use the SSL_PROTOCOL_VERSION_xxx enumerators defined in ssl_config.h.)
+diff --git a/services/network/public/mojom/ssl_config.mojom b/services/network/public/mojom/ssl_config.mojom
+--- a/services/network/public/mojom/ssl_config.mojom
++++ b/services/network/public/mojom/ssl_config.mojom
+@@ -43,6 +43,11 @@
+ // This is a combination of net::SSLContextConfig and
+ // net::CertVerifier::Config's fields. See those two classes for descriptions.
+ struct SSLConfig {
++  // Per-NetworkContext managed-Profile overrides, separate from shared policy.
++  // Even an empty map is authoritative when the scoped flag is true.
++  map<string, string> panda_tls_config;
++  bool panda_tls_is_profile_scoped = false;
++
+   bool rev_checking_enabled = false;
+   bool rev_checking_required_local_anchors = false;
+ 
+diff --git a/services/network/ssl_config_service_mojo.cc b/services/network/ssl_config_service_mojo.cc
+--- a/services/network/ssl_config_service_mojo.cc
++++ b/services/network/ssl_config_service_mojo.cc
+@@ -63,6 +63,13 @@
+ 
+   net::SSLContextConfig old_config = ssl_context_config_;
+   ssl_context_config_ = MojoSSLConfigToSSLContextConfig(ssl_config);
++  // Browser-wide preference/policy updates must not replace this context's
++  // immutable Profile override, including its intentionally empty native map.
++  // Certificate-verifier settings below still receive the ordinary updates.
++  if (old_config.panda_tls_is_profile_scoped) {
++    ssl_context_config_.panda_tls_config = old_config.panda_tls_config;
++    ssl_context_config_.panda_tls_is_profile_scoped = true;
++  }
+   ProcessConfigUpdate(old_config, ssl_context_config_, force_notification);
+ 
+   net::CertVerifier::Config old_cert_verifier_config = cert_verifier_config_;
+diff --git a/services/network/ssl_config_service_mojo_unittest.cc b/services/network/ssl_config_service_mojo_unittest.cc
+--- a/services/network/ssl_config_service_mojo_unittest.cc
++++ b/services/network/ssl_config_service_mojo_unittest.cc
+@@ -479,5 +479,51 @@
+   RunConversionTests(*mojo_config, expected_net_config);
+ }
+ 
++TEST_F(NetworkServiceSSLConfigServiceTest,
++       PandaProfileTlsOverridesRemainIndependentAcrossPolicyUpdates) {
++  auto first_config = mojom::SSLConfig::New();
++  first_config->panda_tls_is_profile_scoped = true;
++  first_config->panda_tls_config.emplace("mode", "custom");
++  first_config->panda_tls_config.emplace("grease", "0");
++  auto second_config = mojom::SSLConfig::New();
++  second_config->panda_tls_is_profile_scoped = true;
++  second_config->panda_tls_config.emplace("mode", "custom");
++  second_config->panda_tls_config.emplace("grease", "1");
++  SSLConfigServiceMojo first(std::move(first_config), {});
++  SSLConfigServiceMojo second(std::move(second_config), {});
++  EXPECT_EQ(first.GetSSLContextConfig().panda_tls_config.at("grease"), "0");
++  EXPECT_EQ(second.GetSSLContextConfig().panda_tls_config.at("grease"), "1");
++
++  auto policy = mojom::SSLConfig::New();
++  policy->version_max = mojom::SSLVersion::kTLS12;
++  policy->rev_checking_enabled = true;
++  first.OnSSLConfigUpdated(policy.Clone());
++  second.OnSSLConfigUpdated(std::move(policy));
++  const auto first_after = first.GetSSLContextConfig();
++  const auto second_after = second.GetSSLContextConfig();
++  EXPECT_TRUE(first_after.panda_tls_is_profile_scoped);
++  EXPECT_TRUE(second_after.panda_tls_is_profile_scoped);
++  EXPECT_EQ(first_after.panda_tls_config.at("grease"), "0");
++  EXPECT_EQ(second_after.panda_tls_config.at("grease"), "1");
++  EXPECT_EQ(first_after.version_max, net::SSL_PROTOCOL_VERSION_TLS1_2);
++  EXPECT_EQ(second_after.version_max, net::SSL_PROTOCOL_VERSION_TLS1_2);
++}
++
++TEST_F(NetworkServiceSSLConfigServiceTest,
++       PandaProfileNativeTlsMapDoesNotInheritSharedOverrides) {
++  auto native = mojom::SSLConfig::New();
++  native->panda_tls_is_profile_scoped = true;
++  SSLConfigServiceMojo service(std::move(native), {});
++  auto policy = mojom::SSLConfig::New();
++  policy->panda_tls_config.emplace("mode", "custom");
++  policy->panda_tls_config.emplace("grease", "0");
++  policy->disabled_cipher_suites.push_back(0xC02F);
++  service.OnSSLConfigUpdated(std::move(policy));
++  const auto config = service.GetSSLContextConfig();
++  EXPECT_TRUE(config.panda_tls_is_profile_scoped);
++  EXPECT_TRUE(config.panda_tls_config.empty());
++  EXPECT_THAT(config.disabled_cipher_suites, testing::ElementsAre(0xC02F));
++}
++
+ }  // namespace
+ }  // namespace network
+diff --git a/services/network/ssl_config_type_converter.cc b/services/network/ssl_config_type_converter.cc
+--- a/services/network/ssl_config_type_converter.cc
++++ b/services/network/ssl_config_type_converter.cc
+@@ -27,6 +27,10 @@
+ net::SSLContextConfig MojoSSLConfigToSSLContextConfig(
+     const network::mojom::SSLConfigPtr& mojo_config) {
+   net::SSLContextConfig net_config;
++  net_config.panda_tls_config.insert(mojo_config->panda_tls_config.begin(),
++                                     mojo_config->panda_tls_config.end());
++  net_config.panda_tls_is_profile_scoped =
++      mojo_config->panda_tls_is_profile_scoped;
+ 
+   net_config.version_min =
+       MojoSSLVersionToNetSSLVersion(mojo_config->version_min);
+diff --git a/third_party/boringssl/src/include/openssl/ssl.h b/third_party/boringssl/src/include/openssl/ssl.h
+--- a/third_party/boringssl/src/include/openssl/ssl.h
++++ b/third_party/boringssl/src/include/openssl/ssl.h
+@@ -5382,6 +5382,10 @@
+ // SSL_CTX_set_grease_enabled configures whether sockets on |ctx| should enable
+ // GREASE. See RFC 8701.
+ OPENSSL_EXPORT void SSL_CTX_set_grease_enabled(SSL_CTX *ctx, int enabled);
++
++// SSL_set_grease_enabled configures GREASE for this connection only. The initial
++// value is copied from its SSL_CTX when the SSL is created.
++OPENSSL_EXPORT void SSL_set_grease_enabled(SSL *ssl, int enabled);
+ 
+ // SSL_CTX_set_permute_extensions configures whether sockets on |ctx| should
+ // permute extensions. For now, this is only implemented for the ClientHello.
+diff --git a/third_party/boringssl/src/ssl/extensions.cc b/third_party/boringssl/src/ssl/extensions.cc
+--- a/third_party/boringssl/src/ssl/extensions.cc
++++ b/third_party/boringssl/src/ssl/extensions.cc
+@@ -2436,7 +2436,7 @@
+     return false;
+   }
+ 
+-  if (override_group_id == 0 && ssl->ctx->grease_enabled) {
++  if (override_group_id == 0 && ssl->config->grease_enabled) {
+     // Add a fake group. See RFC 8701.
+     if (!CBB_add_u16(cbb.get(), ssl_get_grease_value(hs, ssl_grease_group)) ||
+         !CBB_add_u16(cbb.get(), 1 /* length */) ||
+@@ -2643,7 +2643,7 @@
+   }
+ 
+   // Add a fake version. See RFC 8701.
+-  if (ssl->ctx->grease_enabled &&
++  if (ssl->config->grease_enabled &&
+       !CBB_add_u16(&versions, ssl_get_grease_value(hs, ssl_grease_version))) {
+     return false;
+   }
+@@ -2707,7 +2707,7 @@
+   }
+ 
+   // Add a fake group. See RFC 8701.
+-  if (ssl->ctx->grease_enabled &&
++  if (ssl->config->grease_enabled &&
+       !CBB_add_u16(&groups_bytes, ssl_get_grease_value(hs, ssl_grease_group))) {
+     return false;
+   }
+@@ -4141,7 +4141,7 @@
+ 
+   hs->inner_extensions_sent = 0;
+ 
+-  if (ssl->ctx->grease_enabled) {
++  if (ssl->config->grease_enabled) {
+     // Add a fake empty extension. See RFC 8701. This always matches
+     // |ssl_add_clienthello_tlsext|, so compress it.
+     uint16_t grease_ext = ssl_get_grease_value(hs, ssl_grease_extension1);
+@@ -4179,7 +4179,7 @@
+     }
+   }
+ 
+-  if (ssl->ctx->grease_enabled) {
++  if (ssl->config->grease_enabled) {
+     // Add a fake non-empty extension. See RFC 8701. This always matches
+     // |ssl_add_clienthello_tlsext|, so compress it.
+     uint16_t grease_ext = ssl_get_grease_value(hs, ssl_grease_extension2);
+@@ -4257,7 +4257,7 @@
+   hs->extensions.sent = 0;
+ 
+   // Add a fake empty extension. See RFC 8701.
+-  if (ssl->ctx->grease_enabled &&
++  if (ssl->config->grease_enabled &&
+       !add_padding_extension(
+           &extensions, ssl_get_grease_value(hs, ssl_grease_extension1), 0)) {
+     return false;
+@@ -4284,7 +4284,7 @@
+     last_was_empty = (bytes_written == 4);
+   }
+ 
+-  if (ssl->ctx->grease_enabled) {
++  if (ssl->config->grease_enabled) {
+     // Add a fake non-empty extension. See RFC 8701.
+     if (!add_padding_extension(
+             &extensions, ssl_get_grease_value(hs, ssl_grease_extension2), 1)) {
+diff --git a/third_party/boringssl/src/ssl/handshake_client.cc b/third_party/boringssl/src/ssl/handshake_client.cc
+--- a/third_party/boringssl/src/ssl/handshake_client.cc
++++ b/third_party/boringssl/src/ssl/handshake_client.cc
+@@ -103,7 +103,7 @@
+   }
+ 
+   // Add a fake cipher suite. See RFC 8701.
+-  if (ssl->ctx->grease_enabled &&
++  if (ssl->config->grease_enabled &&
+       !CBB_add_u16(&child, ssl_get_grease_value(hs, ssl_grease_cipher))) {
+     return false;
+   }
+diff --git a/third_party/boringssl/src/ssl/internal.h b/third_party/boringssl/src/ssl/internal.h
+--- a/third_party/boringssl/src/ssl/internal.h
++++ b/third_party/boringssl/src/ssl/internal.h
+@@ -3403,6 +3403,10 @@
+   // a valid list, only X.509 certificates are accepted by default.
+   InplaceVector<uint8_t, kNumCertTypes> accepted_peer_cert_types;
+ 
++  // grease_enabled is copied from SSL_CTX when this connection is created.
++  // It can then be configured without mutating any other connection's GREASE.
++  bool grease_enabled : 1;
++
+   // ech_grease_enabled controls whether ECH GREASE may be sent in the
+   // ClientHello.
+   bool ech_grease_enabled : 1;
+diff --git a/third_party/boringssl/src/ssl/ssl_lib.cc b/third_party/boringssl/src/ssl/ssl_lib.cc
+--- a/third_party/boringssl/src/ssl/ssl_lib.cc
++++ b/third_party/boringssl/src/ssl/ssl_lib.cc
+@@ -569,6 +569,7 @@
+ 
+ SSL_CONFIG::SSL_CONFIG(SSL *ssl_arg)
+     : ssl(ssl_arg),
++      grease_enabled(ssl_arg->ctx->grease_enabled),
+       ech_grease_enabled(false),
+       signed_cert_timestamps_enabled(false),
+       ocsp_stapling_enabled(false),
+@@ -3132,6 +3133,12 @@
+   ctx->grease_enabled = !!enabled;
+ }
+ 
++void SSL_set_grease_enabled(SSL *ssl, int enabled) {
++  if (ssl->config) {
++    ssl->config->grease_enabled = !!enabled;
++  }
++}
++
+ void SSL_CTX_set_permute_extensions(SSL_CTX *ctx, int enabled) {
+   ctx->permute_extensions = !!enabled;
+ }
+diff --git a/third_party/boringssl/src/ssl/ssl_test.cc b/third_party/boringssl/src/ssl/ssl_test.cc
+--- a/third_party/boringssl/src/ssl/ssl_test.cc
++++ b/third_party/boringssl/src/ssl/ssl_test.cc
+@@ -595,6 +595,33 @@
+   return true;
+ }
+ 
++TEST(SSLTest, GreaseConnectionIsolation) {
++  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
++  ASSERT_TRUE(ctx);
++  SSL_CTX_set_grease_enabled(ctx.get(), 1);
++  bssl::UniquePtr<SSL> first(SSL_new(ctx.get()));
++  bssl::UniquePtr<SSL> second(SSL_new(ctx.get()));
++  ASSERT_TRUE(first);
++  ASSERT_TRUE(second);
++  EXPECT_TRUE(first->config->grease_enabled);
++  EXPECT_TRUE(second->config->grease_enabled);
++
++  SSL_set_grease_enabled(first.get(), 0);
++  EXPECT_FALSE(first->config->grease_enabled);
++  EXPECT_TRUE(second->config->grease_enabled);
++  EXPECT_TRUE(ctx->grease_enabled);
++
++  // Later context defaults affect newly created connections only.
++  SSL_CTX_set_grease_enabled(ctx.get(), 0);
++  bssl::UniquePtr<SSL> third(SSL_new(ctx.get()));
++  ASSERT_TRUE(third);
++  EXPECT_FALSE(third->config->grease_enabled);
++  EXPECT_TRUE(second->config->grease_enabled);
++  SSL_set_grease_enabled(third.get(), 1);
++  EXPECT_TRUE(third->config->grease_enabled);
++  EXPECT_FALSE(ctx->grease_enabled);
++}
++
+ TEST(SSLTest, CipherRules) {
+   for (const CipherTest &t : kCipherTests) {
+     SCOPED_TRACE(t.rule);

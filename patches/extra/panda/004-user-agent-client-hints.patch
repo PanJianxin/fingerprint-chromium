@@ -1,0 +1,23 @@
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -681,7 +681,19 @@
+   // Notes: Sending low entropy hints with empty values may cause requests being
+   // blocked by web application firewall software, etc.
+   std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
+-  if (custom_ua.has_value()) {
++  // A Panda identity specifies UA and the matching full-version/platform
++  // together. Keep its high-entropy hints instead of returning blank defaults.
++  // Arbitrary standalone --user-agent overrides retain Chromium's behavior.
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  const std::string fingerprint_version =
++      command_line->GetSwitchValueASCII(switches::kFingerprintBrandVersion);
++  const bool coherent_fingerprint_ua =
++      custom_ua.has_value() &&
++      command_line->HasSwitch(switches::kFingerprint) &&
++      command_line->HasSwitch(switches::kFingerprintPlatform) &&
++      !fingerprint_version.empty() &&
++      custom_ua->find("Chrome/" + fingerprint_version + " ") != std::string::npos;
++  if (custom_ua.has_value() && !coherent_fingerprint_ua) {
+     return base::FeatureList::IsEnabled(blink::features::kUACHOverrideBlank)
+                ? blink::UserAgentMetadata()
+                : metadata;

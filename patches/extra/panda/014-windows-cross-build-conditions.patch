@@ -1,0 +1,95 @@
+--- a/build/toolchain/win/win_toolchain_data.gni
++++ b/build/toolchain/win/win_toolchain_data.gni
+@@ -28,7 +28,7 @@
+                     "environment.x64",
+                   ],
+                   "scope")
+-  if (target_cpu == "arm64" || host_cpu == "arm64") {
++  if (target_cpu == "arm64" || (host_os == "win" && host_cpu == "arm64")) {
+     win_toolchain_data_arm64 =
+         exec_script("//build/toolchain/win/setup_toolchain.py",
+                     [
+--- a/build/toolchain/win/toolchain.gni
++++ b/build/toolchain/win/toolchain.gni
+@@ -741,7 +741,12 @@
+ 
+   assert(defined(invoker.toolchain_arch))
+   toolchain_arch = invoker.toolchain_arch
+-  rust_host_toolchain_arch = host_cpu
++  # Windows-host variants are not the native build-tool toolchain on Mac.
++  # Do not require a Windows ARM64 SDK solely because the Mac host is ARM64.
++  rust_host_toolchain_arch = target_cpu
++  if (host_os == "win") {
++    rust_host_toolchain_arch = host_cpu
++  }
+ 
+   # The toolchain data for `msvc_toolchain()`.
+   if (toolchain_arch == "x86") {
+--- a/build/rust/rust_bindgen_generator.gni
++++ b/build/rust/rust_bindgen_generator.gni
+@@ -246,14 +246,14 @@
+       # depot_tools. This is negotiated by python scripts and the result is
+       # available in //build/toolchain/win/win_toolchain_data.gni. From there
+       # we get the `include_flags_imsvc` which point to the system headers.
+-      if (host_cpu == "x86") {
++      if (current_cpu == "x86") {
+         win_toolchain_data = win_toolchain_data_x86
+-      } else if (host_cpu == "x64") {
++      } else if (current_cpu == "x64") {
+         win_toolchain_data = win_toolchain_data_x64
+-      } else if (host_cpu == "arm64") {
++      } else if (current_cpu == "arm64") {
+         win_toolchain_data = win_toolchain_data_arm64
+       } else {
+-        error("Unsupported host_cpu, add it to win_toolchain_data.gni")
++        error("Unsupported current_cpu, add it to win_toolchain_data.gni")
+       }
+       args += win_toolchain_data.include_flags_imsvc_list
+     }
+--- a/chrome/installer/setup/BUILD.gn
++++ b/chrome/installer/setup/BUILD.gn
+@@ -6,6 +6,7 @@
+ import("//build/config/chrome_build.gni")
+ import("//chrome/process_version_rc_template.gni")
+ import("//services/webnn/features.gni")
++import("//rlz/buildflags/buildflags.gni")
+ import("//testing/test.gni")
+ 
+ if (is_win) {
+@@ -43,10 +44,13 @@
+       "//components/crash/core/app:crash_export_thunks",
+       "//components/crash/core/app:run_as_crashpad_handler",
+       "//content/public/common:static_switches",
+-      "//rlz:rlz_lib_no_network",
+       "//services/webnn:buildflags",
+       "//url",
+     ]
++
++    if (enable_rlz_support) {
++      deps += [ "//rlz:rlz_lib_no_network" ]
++    }
+ 
+     libs = [ "netapi32.lib" ]
+   }
+@@ -190,6 +194,10 @@
+       "//chrome/test/data/installer/",
+     ]
+ 
++    if (enable_rlz_support) {
++      deps += [ "//rlz:rlz_lib_no_network" ]
++    }
++
+     libs = [ "netapi32.lib" ]
+ 
+     if (is_chrome_branded) {
+--- a/rlz/BUILD.gn
++++ b/rlz/BUILD.gn
+@@ -205,7 +205,7 @@
+   }
+ }
+ 
+-if (!is_ios && !is_android) {
++if (enable_rlz_support && !is_ios && !is_android) {
+   executable("rlz_id") {
+     sources = [ "examples/rlz_id.cc" ]
+     deps = [
